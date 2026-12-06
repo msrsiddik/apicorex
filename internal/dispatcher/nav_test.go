@@ -219,6 +219,25 @@ func TestEncodeNavDropsAMenuTooBigForAHeader(t *testing.T) {
 	}
 }
 
+// The menu of a tenant with both Schoolyze (17 entries) and Accounting (8) came
+// to about 8.2 KB encoded and was dropped by the original 6 KB cap, so the
+// sidebar lost the ledger link with nothing said anywhere. Entries here are
+// sized like the real ones: labels and group labels in both locales.
+func TestEncodeNavKeepsTheSchoolAndLedgerMenuTogether(t *testing.T) {
+	var both []navEntry
+	for i := 0; i < 25; i++ {
+		both = append(both, navEntry{
+			Plugin: "schoolyze", Key: "entry-key", Href: "/school/students/somewhere", Group: "schoolyze",
+			Icon:        "layout-dashboard",
+			Labels:      map[string]string{"bn": "শিক্ষার্থী ব্যবস্থাপনা", "en": "Student management"},
+			GroupLabels: map[string]string{"bn": "স্কুলজাইজ", "en": "Schoolyze"},
+		})
+	}
+	if encodeNav(both) == "" {
+		t.Fatal("the school and ledger menus together were dropped for size")
+	}
+}
+
 func TestEncodeNavEmptyIsEmpty(t *testing.T) {
 	if encodeNav(nil) != "" {
 		t.Fatal("an empty menu produced a header")
