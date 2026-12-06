@@ -139,6 +139,24 @@ func (i *Introspector) Resolve(ctx context.Context, tokenHash, actingUserID stri
 	return id, err
 }
 
+// Forget drops every cached answer for a token. It exists for sign-out: Identity
+// revokes the token in its database at once, but Core keeps answering "valid"
+// from this cache for up to cacheTTL, so without it a copy of the token
+// outlives the click on "Sign out" by that long.
+func (i *Introspector) Forget(tokenHash string) {
+	if tokenHash == "" {
+		return
+	}
+	prefix := tokenHash + "|"
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	for k := range i.cache {
+		if strings.HasPrefix(k, prefix) {
+			delete(i.cache, k)
+		}
+	}
+}
+
 // ResolvePlatform resolves a self-contained PLATFORM_SECRET session token
 // (Identity's zps_... prefix). Unlike Resolve, the RAW token — not a hash —
 // travels to Identity: there is no DB row behind it to protect, since the

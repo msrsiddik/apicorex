@@ -33,6 +33,9 @@ const identityKey = "identity"
 // carry the user's credentials.
 const TokenCookie = "apicorex_token"
 
+// signOutPath is the suite's one sign-out, served by Identity.
+const signOutPath = "/logout"
+
 // HeaderActingUser is CLIENT-supplied input: the PIN-unlocked user the device
 // claims is operating it. It is validated (membership + status) during
 // introspection, then consumed — plugins never see it, only the trusted
@@ -120,6 +123,13 @@ func OptionalAuth(introspector *auth.Introspector) gin.HandlerFunc {
 		if !ok {
 			c.Next()
 			return
+		}
+		if c.Request.Method == http.MethodPost && c.Request.URL.Path == signOutPath {
+			// Sign-out is public (a session Core already rejects must still be
+			// able to clear its cookie), so it lands here. Identity revokes the
+			// token while the request is proxied; once it has answered, forget
+			// what was cached, or the token keeps working for the cache's TTL.
+			defer introspector.Forget(auth.HashToken(tokenStr))
 		}
 		var (
 			id  *auth.Identity
