@@ -36,6 +36,10 @@ const TokenCookie = "apicorex_token"
 // signOutPath is the suite's one sign-out, served by Identity.
 const signOutPath = "/logout"
 
+// signOutEverywhereSuffix ends the path of Identity's sign-out-everywhere call,
+// whatever prefix Core serves Identity under.
+const signOutEverywhereSuffix = "/auth/logout-all"
+
 // HeaderActingUser is CLIENT-supplied input: the PIN-unlocked user the device
 // claims is operating it. It is validated (membership + status) during
 // introspection, then consumed — plugins never see it, only the trusted
@@ -98,6 +102,12 @@ func AuthWithLogin(introspector *auth.Introspector, loginURL string) gin.Handler
 			return
 		}
 		c.Set(identityKey, id)
+		if c.Request.Method == http.MethodPost && strings.HasSuffix(c.Request.URL.Path, signOutEverywhereSuffix) {
+			// "Sign out everywhere" ends this session too. Same reason as the
+			// plain sign-out: forget the cached answer once Identity has
+			// replied, or this token outlives the click by the cache's TTL.
+			defer introspector.Forget(auth.HashToken(tokenStr))
+		}
 		c.Next()
 	}
 }
