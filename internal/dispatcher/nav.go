@@ -3,6 +3,7 @@ package dispatcher
 import (
 	"encoding/base64"
 	"encoding/json"
+	"log"
 	"sort"
 	"strings"
 
@@ -21,16 +22,25 @@ import (
 
 // maxNavHeaderBytes caps the injected header.
 //
-// Headers are not a generous transport: servers commonly refuse a request whose
-// headers exceed 8 KB in total, and this one shares that budget with the roles,
-// permissions and features already going the same way. Two plugins produce
-// roughly 2 KB encoded; eight would not fit, and the honest answer then is an
-// endpoint the panel fetches once rather than a header on every request.
+// Headers are not a generous transport: this one shares its budget with the
+// roles, permissions and features already going the same way, and the strictest
+// server a plugin is likely to run on (Node's default is 16 KB for all of a
+// request's headers together) has to fit the lot.
+//
+// The first cap here was 6 KB, sized when two plugins produced roughly 2 KB.
+// Schoolyze (17 entries) beside Accounting (8) encodes to about 8.2 KB — every
+// entry carries its labels and its group's labels in both locales — so the
+// header was dropped for exactly the tenant that had both products, and the
+// sidebar quietly lost the ledger. 12 KB holds about 35 entries of that size.
+// When that is outgrown the honest answer is still an endpoint the panel
+// fetches once rather than a bigger header on every request.
 //
 // Truncating silently would hand someone a menu missing entries with nothing
 // said, so this drops the header entirely and lets the plugin fall back to its
 // own menu — a plugin's own island, which is what it had before any of this.
-const maxNavHeaderBytes = 6 * 1024
+// Dropping is logged, because a menu that shrinks with no trace anywhere is
+// the failure this limit already caused once.
+const maxNavHeaderBytes = 12 * 1024
 
 // navEntry is the wire shape of one merged entry.
 //
@@ -161,6 +171,8 @@ func encodeNav(entries []navEntry) string {
 	}
 	encoded := base64.StdEncoding.EncodeToString(raw)
 	if len(encoded) > maxNavHeaderBytes {
+		log.Printf("[nav] merged menu of %d entries is %d bytes encoded, over the %d-byte header limit — sending none, panels fall back to their own menus",
+			len(entries), len(encoded), maxNavHeaderBytes)
 		return ""
 	}
 	return encoded
