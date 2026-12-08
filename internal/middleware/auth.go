@@ -203,6 +203,23 @@ func IdentityFrom(c *gin.Context) *auth.Identity {
 // handed a redirect to an HTML page has been answered honestly, and guessing
 // from user agents or cookies would be a rule nobody could predict.
 func rejectUnauthenticated(c *gin.Context, loginURL, reason string) {
+	// An htmx request is a page asking for a piece of itself — a list search, a
+	// swapped panel. A 303 to the login is followed by the browser and the login
+	// page lands in the fragment's target; and `next` would be the fragment's
+	// address, so signing in afterwards left the person on a bare unstyled list
+	// (QA F-093). htmx obeys HX-Redirect with a whole-window navigation, so the
+	// answer is that, with `next` the page the person was looking at, which the
+	// request names in HX-Current-URL. Any method: a form posted from an expired
+	// page gets the same answer instead of a silent 401.
+	if loginURL != "" && c.GetHeader("HX-Request") == "true" {
+		next := htmxCurrentPath(c.Request)
+		if next == "" {
+			next = c.Request.URL.RequestURI()
+		}
+		c.Header("HX-Redirect", loginURL+"?next="+url.QueryEscape(next))
+		c.AbortWithStatus(http.StatusUnauthorized)
+		return
+	}
 	if loginURL != "" && wantsHTML(c.Request) {
 		// Where they were going, so the login can return them. Path and query
 		// only: a full URL here would let a crafted link bounce a user to
@@ -224,4 +241,27 @@ func wantsHTML(r *http.Request) bool {
 		return false
 	}
 	return strings.Contains(r.Header.Get("Accept"), "text/html")
+}
+
+// htmxCurrentPath is the path and query of the page an htmx request was made
+// from (the HX-Current-URL header), or "" when it is missing or not a plain
+// path on this site. Path and query only, for the reason given in
+// rejectUnauthenticated: nothing here may send a person to another origin.
+func htmxCurrentPath(r *http.Request) string {
+	raw := r.Header.Get("HX-Current-URL")
+	if raw == "" {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return ""
+	}
+	p := u.EscapedPath()
+	if p == "" || p[0] != '/' || strings.HasPrefix(p, "//") {
+		return ""
+	}
+	if u.RawQuery != "" {
+		p += "?" + u.RawQuery
+	}
+	return p
 }

@@ -84,6 +84,60 @@ func TestRejectFallsBackToJSONWithoutALoginURL(t *testing.T) {
 	}
 }
 
+// QA F-093: an expired session during an htmx list search sent the person, after
+// signing in, to the bare fragment. The answer for htmx is HX-Redirect to the
+// login with the page they were on, never the fragment's own address.
+func TestRejectAnswersHtmxWithAWholeWindowRedirectToThePage(t *testing.T) {
+	for _, method := range []string{http.MethodGet, http.MethodPost} {
+		w := httptest.NewRecorder()
+		c := ginContextFor(w, httptest.NewRequest(method, "/school/students/rows?q=Retest", nil))
+		c.Request.Header.Set("Accept", "text/html")
+		c.Request.Header.Set("HX-Request", "true")
+		c.Request.Header.Set("HX-Current-URL", "https://school.example.test/school/students?class=6")
+
+		rejectUnauthenticated(c, "/login", "missing authorization header")
+
+		if w.Code != http.StatusUnauthorized {
+			t.Fatalf("%s: status %d, want 401", method, w.Code)
+		}
+		if got, want := w.Header().Get("HX-Redirect"), "/login?next=%2Fschool%2Fstudents%3Fclass%3D6"; got != want {
+			t.Fatalf("%s: HX-Redirect = %q, want %q", method, got, want)
+		}
+		if w.Header().Get("Location") != "" {
+			t.Fatalf("%s: a 303 would be followed into the fragment's target", method)
+		}
+	}
+}
+
+func TestRejectHtmxNeverSendsAPersonToAnotherOrigin(t *testing.T) {
+	for _, current := range []string{"https://evil.example/", "//evil.example/x", "javascript:alert(1)", ""} {
+		w := httptest.NewRecorder()
+		c := ginContextFor(w, httptest.NewRequest(http.MethodGet, "/school/students/rows", nil))
+		c.Request.Header.Set("HX-Request", "true")
+		c.Request.Header.Set("HX-Current-URL", current)
+
+		rejectUnauthenticated(c, "/login", "x")
+
+		got := w.Header().Get("HX-Redirect")
+		if got == "" || got[0] != '/' || len(got) > 1 && got[1] == '/' {
+			t.Fatalf("HX-Current-URL %q gave HX-Redirect %q", current, got)
+		}
+	}
+}
+
+// A request that is not htmx keeps the answer it always had.
+func TestRejectLeavesNonHtmxRequestsAlone(t *testing.T) {
+	w := httptest.NewRecorder()
+	c := ginContextFor(w, httptest.NewRequest(http.MethodGet, "/school/fees", nil))
+	c.Request.Header.Set("Accept", "text/html")
+
+	rejectUnauthenticated(c, "/login", "x")
+
+	if w.Code != http.StatusSeeOther || w.Header().Get("HX-Redirect") != "" {
+		t.Fatalf("status %d / HX-Redirect %q", w.Code, w.Header().Get("HX-Redirect"))
+	}
+}
+
 // ginContextFor builds the minimum gin needs to record a response.
 func ginContextFor(w *httptest.ResponseRecorder, r *http.Request) *gin.Context {
 	gin.SetMode(gin.ReleaseMode)
