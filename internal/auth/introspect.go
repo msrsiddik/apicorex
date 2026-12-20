@@ -57,6 +57,10 @@ type Identity struct {
 	// alongside permissions because they ride the same introspection call —
 	// every plugin gets them with no extra request and no new trust boundary.
 	Features []string `json:"features"`
+	// StepUpAt is when the session's owner last proved who they are (unix
+	// seconds), forwarded as X-ApiCoreX-Step-Up-At. Zero when there is no
+	// proof to report.
+	StepUpAt int64 `json:"step_up_at,omitempty"`
 	// TokenHash is the sha256 of the bearer — injected so Identity's logout /
 	// branch-switch can act on the exact token row.
 	TokenHash string `json:"-"`

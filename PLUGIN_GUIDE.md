@@ -290,6 +290,7 @@ After resolving the device token (by calling Identity's `/internal/introspect`),
 | `X-ApiCoreX-Permissions` | Comma-separated permissions of the acting **user** |
 | `X-ApiCoreX-Features` | Comma-separated modules the **tenant** has, as `plugin:key` |
 | `X-ApiCoreX-Request-ID` | Per-request trace ID |
+| `X-ApiCoreX-Step-Up-At` | When the session's owner last proved who they are, unix seconds — see below. Absent when there is no proof to report |
 
 Do not confuse the last two — the whole module system rests on the difference:
 
@@ -298,6 +299,26 @@ Do not confuse the last two — the whole module system rests on the difference:
   identical for every user of that tenant.
 
 On a public route (auth skipped) these headers are absent — check for empty values in your handler.
+
+### `X-ApiCoreX-Step-Up-At` guards sensitive actions
+
+A session lives for weeks, so the actions that would hurt most in the wrong
+hands — adding or removing a guardian, changing a phone, paying, approving a
+join request, revoking a device, deleting an account — should ask for proof
+given in the last ten minutes rather than trust the session alone.
+
+The header is that proof's time. Signing in sets it; after that the person
+confirms with a code through Identity (`GET /auth/step-up` for the session's
+state, `POST /auth/step-up/start` for a code, `POST /auth/step-up/verify` to
+confirm). Refuse a sensitive action when the header is missing or older than
+your window, with `403` and `{"code": "step_up_required", "max_age_seconds":
+600, "step_up": "/auth/step-up"}`; the client confirms and repeats the request.
+Core drops its cached introspection when a confirmation succeeds, so the repeat
+carries the new time.
+
+It is absent when someone other than the session's owner is using the device
+(a PIN switch): the owner's proof is not theirs. Trust it only with header
+signatures verified (below) — reached directly, a caller could claim any time.
 
 ### `X-ApiCoreX-Schema` is yours alone
 

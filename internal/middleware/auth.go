@@ -57,6 +57,12 @@ const signOutPath = "/logout"
 // whatever prefix Core serves Identity under.
 const signOutEverywhereSuffix = "/auth/logout-all"
 
+// stepUpVerifySuffix ends the path of Identity's step-up confirmation. The
+// session's proof time is part of the cached introspection, so the cache is
+// dropped once Identity has answered: the request the client repeats right
+// after must carry the new time, not wait out the cache.
+const stepUpVerifySuffix = "/auth/step-up/verify"
+
 // HeaderActingUser is CLIENT-supplied input: the PIN-unlocked user the device
 // claims is operating it. It is validated (membership + status) during
 // introspection, then consumed — plugins never see it, only the trusted
@@ -123,6 +129,9 @@ func AuthWithLogin(introspector *auth.Introspector, loginURL string) gin.Handler
 			// "Sign out everywhere" ends this session too. Same reason as the
 			// plain sign-out: forget the cached answer once Identity has
 			// replied, or this token outlives the click by the cache's TTL.
+			defer introspector.Forget(auth.HashToken(tokenStr))
+		}
+		if c.Request.Method == http.MethodPost && strings.HasSuffix(c.Request.URL.Path, stepUpVerifySuffix) {
 			defer introspector.Forget(auth.HashToken(tokenStr))
 		}
 		c.Next()

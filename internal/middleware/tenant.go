@@ -1,6 +1,7 @@
 package middleware
 
 import (
+	"strconv"
 	"strings"
 
 	"github.com/gin-gonic/gin"
@@ -52,6 +53,13 @@ const (
 	// logout / branch-switch can act on the exact token row without ever seeing
 	// the raw token.
 	HeaderTokenHash = "X-ApiCoreX-Token-Hash"
+	// HeaderStepUpAt is when the session's owner last proved who they are, in
+	// unix seconds — at sign-in, then by a code (Identity's /auth/step-up).
+	// A plugin refuses a sensitive action when it is older than its window
+	// (plugin-go's RequireStepUp). Absent when there is no proof to report,
+	// including when someone else is using the owner's device through a PIN
+	// switch. Signed like the rest, so a client cannot claim fresh proof.
+	HeaderStepUpAt = "X-ApiCoreX-Step-Up-At"
 	// HeaderForwardedHost carries the hostname the browser actually asked for.
 	//
 	// A plugin cannot otherwise know it: the proxy director overwrites Host with
@@ -162,6 +170,9 @@ func InjectTenantHeaders(c *gin.Context, schema, nav string) {
 	h.Set(HeaderPermissions, strings.Join(id.Permissions, ","))
 	h.Set(HeaderFeatures, strings.Join(id.Features, ","))
 	h.Set(HeaderTokenHash, id.TokenHash)
+	if id.StepUpAt > 0 {
+		h.Set(HeaderStepUpAt, strconv.FormatInt(id.StepUpAt, 10))
+	}
 	if rid := c.GetHeader("X-Request-ID"); rid != "" {
 		h.Set(HeaderRequestID, rid)
 	}
