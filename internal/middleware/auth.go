@@ -16,6 +16,23 @@ import (
 
 const identityKey = "identity"
 
+// HasCredential reports whether a request carries a token or a session
+// cookie — valid or not.
+func HasCredential(c *gin.Context) bool {
+	if c.GetHeader("Authorization") != "" {
+		return true
+	}
+	_, err := c.Cookie(TokenCookie)
+	return err == nil
+}
+
+// Authenticated reports whether a request's caller was identified (a valid
+// token or session); after the auth middleware has run.
+func Authenticated(c *gin.Context) bool {
+	_, ok := c.Get(identityKey)
+	return ok
+}
+
 // TokenCookie is where a browser-driven plugin UI keeps its device token.
 //
 // A server-rendered page cannot set an Authorization header on an ordinary

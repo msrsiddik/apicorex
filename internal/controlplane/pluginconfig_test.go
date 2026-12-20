@@ -25,6 +25,7 @@ type cpHarness struct {
 	engine *gin.Engine
 	reg    *registry.Registry
 	store  *store.Store
+	cp     *Handlers
 }
 
 func newCPHarness(t *testing.T, allowlist []string, withStore bool) *cpHarness {
@@ -33,7 +34,7 @@ func newCPHarness(t *testing.T, allowlist []string, withStore bool) *cpHarness {
 	reg := registry.New()
 	disp := dispatcher.New(reg, protection.NewCircuitBreaker(5, 0), protection.NewBulkhead(10), config.Defaults())
 	h := New(reg, disp, openapi.NewInjector(), "plugin-key", allowlist, "plugin-key", "dashboard-secret")
-	out := &cpHarness{t: t, reg: reg}
+	out := &cpHarness{t: t, reg: reg, cp: h}
 	if withStore {
 		key := make([]byte, 32)
 		rand.Read(key)

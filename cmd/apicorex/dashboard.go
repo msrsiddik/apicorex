@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/gin-gonic/gin"
+	"github.com/msrsiddik/apicorex/internal/secheaders"
 )
 
 // dashboardFS is Core's own gateway dashboard: a Next.js app statically
@@ -53,6 +54,11 @@ func serveDashboard(c *gin.Context) {
 			c.String(http.StatusInternalServerError, "dashboard UI missing")
 			return
 		}
+	}
+	if strings.HasPrefix(ctype, "text/html") {
+		// A static export has inline scripts Core cannot template; the nonce
+		// goes on them as they are served, so the CSP allows them.
+		data = secheaders.AddNonce(data, secheaders.Nonce(c))
 	}
 	c.Data(http.StatusOK, ctype, data)
 }

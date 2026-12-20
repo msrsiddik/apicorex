@@ -1,6 +1,7 @@
 package adminapi
 
 import (
+	"fmt"
 	"net/http"
 	"sort"
 	"strconv"
@@ -16,6 +17,43 @@ type pluginKeysView struct {
 	// when it is not registered.
 	Auth string            `json:"auth"`
 	Keys []store.PluginKey `json:"keys"`
+	// InternalCalls is who has called the plugin's internal routes since it
+	// started ("core", plugin names, "shared", "refused"); absent when the
+	// plugin reports nothing (it does not name its callers yet).
+	InternalCalls map[string]int64 `json:"internal_calls,omitempty"`
+}
+
+// InternalCallsRegistry is what the keys screen reads about internal-route
+// callers, apart from Registry.
+type InternalCallsRegistry interface {
+	InternalCallsByName(name string) (map[string]int64, bool)
+}
+
+// sharedKeyBlockers lists why turning the shared key off would break
+// something now: a plugin that registered with it, a plugin whose internal
+// routes have been called with it, and Identity when it has never accepted
+// Core's signed introspection (Core then stops sending the shared key it
+// still relies on).
+func (h *Handlers) sharedKeyBlockers() []string {
+	var out []string
+	ic, _ := h.reg.(InternalCallsRegistry)
+	for _, n := range h.reg.Names() {
+		if auth, ok := h.reg.AuthByName(n); ok && auth == "shared" {
+			out = append(out, n+" registers with it")
+		}
+		if ic == nil {
+			continue
+		}
+		calls, _ := ic.InternalCallsByName(n)
+		if calls["shared"] > 0 {
+			out = append(out, fmt.Sprintf("%s's internal routes were called with it %d times since it started", n, calls["shared"]))
+		}
+		if n == "identity" && calls["core"] == 0 {
+			out = append(out, "identity has not yet accepted Core's signed introspection")
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 func (h *Handlers) listKeys(c *gin.Context) {
@@ -38,6 +76,9 @@ func (h *Handlers) listKeys(c *gin.Context) {
 		v := &pluginKeysView{Plugin: name, Keys: []store.PluginKey{}}
 		if auth, ok := h.reg.AuthByName(name); ok {
 			v.Registered, v.Auth = true, auth
+		}
+		if ic, ok := h.reg.(InternalCallsRegistry); ok {
+			v.InternalCalls, _ = ic.InternalCallsByName(name)
 		}
 		byPlugin[name] = v
 		return v
@@ -81,9 +122,10 @@ func (h *Handlers) revokeKey(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"success": true})
 }
 
-// setSharedKey turns acceptance of the shared PLUGIN_API_KEY on or off.
-// Turning it off while a registered plugin still uses it is refused unless
-// forced: that plugin keeps running, and is locked out at its next restart.
+// setSharedKey turns acceptance of the shared PLUGIN_API_KEY on or off — for
+// calls to Core, and, through register and heartbeat replies, for plugins'
+// internal routes. Turning it off while anything still uses it is refused
+// unless forced (see sharedKeyBlockers).
 func (h *Handlers) setSharedKey(c *gin.Context) {
 	var req struct {
 		Accept bool `json:"accept"`
@@ -94,16 +136,9 @@ func (h *Handlers) setSharedKey(c *gin.Context) {
 		return
 	}
 	if !req.Accept && !req.Force {
-		var still []string
-		for _, n := range h.reg.Names() {
-			if auth, ok := h.reg.AuthByName(n); ok && auth == "shared" {
-				still = append(still, n)
-			}
-		}
-		if len(still) > 0 {
-			sort.Strings(still)
+		if still := h.sharedKeyBlockers(); len(still) > 0 {
 			c.JSON(http.StatusConflict, gin.H{
-				"error":           "these plugins still use the shared key and would be locked out at their next restart",
+				"error":           "the shared key is still in use, and turning it off would lock these out",
 				"still_on_shared": still,
 			})
 			return

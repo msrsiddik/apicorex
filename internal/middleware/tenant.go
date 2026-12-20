@@ -78,24 +78,27 @@ const (
 	// the plugin's own prefix is still in the URL — which is the ordinary case
 	// and the one every existing deployment stays in.
 	HeaderHostPrefix = "X-ApiCoreX-Host-Prefix"
+	// HeaderSignature is Core's signature over the others — see
+	// internal/headersig. Stripped like them: a client's own is noise at best.
+	HeaderSignature = "X-ApiCoreX-Signature"
 )
-
-var apicorexHeaders = []string{
-	HeaderTenantID, HeaderTenantSlug, HeaderSchema, HeaderTenantSchema, HeaderNav,
-	HeaderBranchID, HeaderBranchSlug,
-	HeaderTenantName, HeaderBranchName,
-	HeaderUserID, HeaderUserName, HeaderUserType, HeaderRoles, HeaderPermissions, HeaderFeatures,
-	HeaderRequestID, HeaderTokenHash, HeaderForwardedHost, HeaderHostPrefix,
-}
 
 // StripSpoofedHeaders removes any client-supplied X-ApiCoreX-* headers so clients
 // cannot impersonate a tenant/user. Runs before auth, on every request. Note:
 // X-Acting-User is NOT stripped — it is legitimate client input, validated and
 // consumed during auth.
+//
+// Every header with the prefix, not a list of known ones (as it was): Core
+// signs every X-ApiCoreX-* header a request carries (headersig), so one a
+// client made up and a list did not name — X-ApiCoreX-Content-SHA256, or
+// whatever header is added next — would reach the plugin with Core's
+// signature on it.
 func StripSpoofedHeaders() gin.HandlerFunc {
 	return func(c *gin.Context) {
-		for _, h := range apicorexHeaders {
-			c.Request.Header.Del(h)
+		for name := range c.Request.Header {
+			if strings.HasPrefix(strings.ToLower(name), "x-apicorex-") {
+				c.Request.Header.Del(name)
+			}
 		}
 		c.Next()
 	}

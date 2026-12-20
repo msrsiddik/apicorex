@@ -39,6 +39,8 @@ type DomainResolver struct {
 	reg       baseURLLookup
 	pluginKey string
 	client    *http.Client
+	// auth, when set, replaces the bare shared key (see CallAuth).
+	auth *CallAuth
 
 	mu    sync.Mutex
 	cache map[string]domainCacheEntry
@@ -98,7 +100,7 @@ func (d *DomainResolver) fetch(ctx context.Context, hostname string) (*ResolvedD
 		return nil, ErrUnavailable
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-Plugin-Key", d.pluginKey)
+	d.authenticate(req, body)
 
 	resp, err := d.client.Do(req)
 	if err != nil {
@@ -118,4 +120,16 @@ func (d *DomainResolver) fetch(ctx context.Context, hostname string) (*ResolvedD
 	default:
 		return nil, ErrUnavailable
 	}
+}
+
+// SetCallAuth makes d sign its calls to Identity (see CallAuth) instead of
+// sending the shared key alone.
+func (d *DomainResolver) SetCallAuth(a *CallAuth) { d.auth = a }
+
+func (d *DomainResolver) authenticate(req *http.Request, body []byte) {
+	if d.auth != nil {
+		d.auth.apply(req, "identity", body)
+		return
+	}
+	req.Header.Set("X-Plugin-Key", d.pluginKey)
 }

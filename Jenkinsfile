@@ -66,8 +66,10 @@ pipeline {
 
         // ── Gateway ─────────────────────────────────────────────────────────
         string(name: 'CORE_PORT', defaultValue: '', description: 'Host+container port for Core (compose default: 9999)')
+        string(name: 'TRUSTED_PROXY_HOPS', defaultValue: '1', description: 'Proxies in front of Core (Caddy = 1; 0 only if Core faces the network). Too low: every caller looks like the proxy and anonymous requests go unlimited. Too high: callers pick their own address.')
+        string(name: 'ASN_DIR', defaultValue: '', description: 'Host directory with ip2asn-combined.tsv.gz (iptoasn.com, `make asn`). Empty = ./data/asn; missing file = no ASN data.')
         string(name: 'CORE_BIND', defaultValue: '', description: 'Interface the gateway port publishes on (compose default: 0.0.0.0). Do not set 127.0.0.1 while plugins reach Core through host.docker.internal — see docker-compose.yml.')
-        string(name: 'CORS_ALLOWED_ORIGINS', defaultValue: '', description: 'Comma-separated browser origins (compose default: unrestricted)')
+        string(name: 'CORS_ALLOWED_ORIGINS', defaultValue: '', description: 'Comma-separated browser origins allowed cross-origin (empty: none; more can be added on the dashboard)')
         string(name: 'LOGIN_URL', defaultValue: '', description: 'Where a browser with no session is sent, e.g. /login. A path on this origin, not a URL. Blank keeps the JSON 401 an API client expects, which is not what a person navigating to a page should see.')
         string(name: 'PRODUCT_HOSTS', defaultValue: '', description: 'Hostnames that stand for one plugin surface, e.g. panel.example.com=/school,gl.example.com=/accounting. Needs the reverse proxy to preserve Host. A malformed entry stops Core from starting.')
         string(name: 'ONDEMAND_TLS_PORT', defaultValue: '', description: 'Turns on the on-demand TLS gate the reverse proxy asks before issuing a certificate for a tenant-owned hostname (compose default: off). 9998 to match Caddyfile.example.')
@@ -191,6 +193,8 @@ pipeline {
                 PRODUCT_HOSTS = "${params.PRODUCT_HOSTS}"
                 ONDEMAND_TLS_PORT = "${params.ONDEMAND_TLS_PORT}"
                 CORE_BIND = "${params.CORE_BIND}"
+                TRUSTED_PROXY_HOPS = "${params.TRUSTED_PROXY_HOPS}"
+                ASN_DIR = "${params.ASN_DIR}"
                 OTEL_EXPORTER_OTLP_ENDPOINT = "${params.OTEL_EXPORTER_OTLP_ENDPOINT}"
                 CONFIG_FILE = "${params.CONFIG_FILE}"
                 RATE_PER_SEC = "${params.RATE_PER_SEC}"

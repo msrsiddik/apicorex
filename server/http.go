@@ -16,11 +16,14 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/msrsiddik/apicorex/internal/auth"
+	"github.com/msrsiddik/apicorex/internal/clientaddr"
 	"github.com/msrsiddik/apicorex/internal/controlplane"
 	"github.com/msrsiddik/apicorex/internal/dispatcher"
+	"github.com/msrsiddik/apicorex/internal/floodguard"
 	"github.com/msrsiddik/apicorex/internal/middleware"
 	"github.com/msrsiddik/apicorex/internal/openapi"
 	"github.com/msrsiddik/apicorex/internal/registry"
+	"github.com/msrsiddik/apicorex/internal/secheaders"
 	ginopenapi "github.com/oaswrap/spec/adapter/ginopenapi"
 	"github.com/oaswrap/spec/option"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
@@ -45,14 +48,47 @@ func NewHTTP(
 	cpHandlers *controlplane.Handlers,
 	dashboardHandler gin.HandlerFunc,
 	addr string,
+	cors *middleware.CORSPolicy,
+	sec *secheaders.Headers,
+	cspReports *secheaders.Reports,
+	addrs *clientaddr.Resolver,
+	flood *floodguard.Guard,
 ) *HTTPServer {
 	gin.SetMode(gin.ReleaseMode)
 	engine := gin.New()
 	engine.Use(gin.Recovery())
 
+	// Who is calling, read once from what Core's own proxies wrote (see
+	// internal/clientaddr) — first, so the dashboard login's limit and every
+	// audit line see the same address. c.ClientIP() reports the socket.
+	clientaddr.Engine(engine)
+	if addrs == nil {
+		addrs = &clientaddr.Resolver{}
+	}
+	engine.Use(addrs.Resolve())
+	if flood == nil {
+		flood = floodguard.New(floodguard.Defaults)
+	}
+	cpHandlers.SetFloodGuard(flood)
+
+	// Security headers on everything Core serves, its own pages included, and
+	// the request's CSP nonce (see internal/secheaders).
+	if sec == nil {
+		sec = secheaders.New(secheaders.Settings{CSPMode: secheaders.ModeReport, HSTS: secheaders.DefaultHSTS})
+	}
+	if cspReports == nil {
+		cspReports = secheaders.NewReports()
+	}
+	engine.Use(sec.Middleware())
+	engine.POST(secheaders.ReportPath, cspReports.Handler)
+
 	// CORS first — browser preflight (OPTIONS) must get CORS headers, not 401.
-	// Allowed origins come from CORS_ALLOWED_ORIGINS (comma-separated); empty = any.
-	engine.Use(middleware.CORS(middleware.ParseOrigins(os.Getenv("CORS_ALLOWED_ORIGINS"))))
+	// Allowed origins: CORS_ALLOWED_ORIGINS plus the dashboard's list; none
+	// means no cross-origin browser access.
+	if cors == nil {
+		cors = middleware.NewCORSPolicy(nil)
+	}
+	engine.Use(middleware.CORS(cors))
 
 	// control plane: plugins register/heartbeat/deregister here
 	cpHandlers.Mount(engine)
@@ -119,7 +155,7 @@ func NewHTTP(
 	// Scalar UI — reads from /docs/openapi.json which includes all plugin routes.
 	// Same session-cookie gate; log in via /dashboard first.
 	engine.GET("/docs", cpHandlers.RequireDashboardSession, func(c *gin.Context) {
-		c.Data(http.StatusOK, "text/html; charset=utf-8", scalarHTML("ApiCoreX", "/docs/openapi.json"))
+		c.Data(http.StatusOK, "text/html; charset=utf-8", secheaders.AddNonce(scalarHTML("ApiCoreX", "/docs/openapi.json"), secheaders.Nonce(c)))
 	})
 
 	// gateway dashboard — embedded Next.js SPA. The static assets are public;
@@ -136,6 +172,10 @@ func NewHTTP(
 
 	// strip any client-supplied X-ApiCoreX-* headers (anti-spoofing) on every request
 	engine.Use(middleware.StripSpoofedHeaders())
+	// The plugin learns the nonce for its <script> tags from this (signed) header.
+	engine.Use(secheaders.PassNonce())
+	// …and the caller's address and network, signed like the rest.
+	engine.Use(clientaddr.PassHeaders())
 
 	// auth middleware (device-token bearer, for proxied plugin routes) — skip
 	// core endpoints, control plane, and plugin public routes. /docs is skipped
@@ -178,9 +218,15 @@ func NewHTTP(
 	// something a crafted link could abuse, and there is no reason for it.
 	authMiddleware := middleware.AuthWithLogin(introspector, os.Getenv("LOGIN_URL"))
 	optionalAuthMiddleware := middleware.OptionalAuth(introspector)
+	// Requests per address, checked before auth so a refused address costs
+	// no introspection call, charged after it: anonymous ones always, ones
+	// with a credential only when it was refused (see internal/floodguard). Core's own endpoints are left alone:
+	// plugins heartbeat from one address, and the dashboard login has its own
+	// limit.
+	engine.Use(flood.Middleware(middleware.HasCredential, coreOwnPath))
 	engine.Use(func(c *gin.Context) {
 		p := c.Request.URL.Path
-		if p == "/health" || p == "/plugins" || p == "/plugin" || p == "/metrics" || strings.HasPrefix(p, "/docs") || strings.HasPrefix(p, "/_core") || strings.HasPrefix(p, "/dashboard") {
+		if coreOwnPath(p) {
 			c.Next()
 			return
 		}
@@ -245,4 +291,10 @@ func (s *HTTPServer) Start(_ context.Context) error {
 // Shutdown gracefully stops the server.
 func (s *HTTPServer) Shutdown(ctx context.Context) error {
 	return s.httpSrv.Shutdown(ctx)
+}
+
+// coreOwnPath is a path Core answers itself rather than proxying.
+func coreOwnPath(p string) bool {
+	return p == "/health" || p == "/plugins" || p == "/plugin" || p == "/metrics" ||
+		strings.HasPrefix(p, "/docs") || strings.HasPrefix(p, "/_core") || strings.HasPrefix(p, "/dashboard")
 }

@@ -72,9 +72,24 @@ services:
       # to set it by hand.
       SEED_DATABASE_URL: ${SEED_DATABASE_URL:-}
       # PLUGIN_ALLOWLIST: identity,sync
-      # Comma-separated origins allowed to call Core from a browser. Empty =
-      # no restriction (dev only).
+      # Comma-separated browser origins (scheme://host[:port]) that may call
+      # Core from another site, with credentials; "*" lets any site read, never
+      # with credentials. Empty = none. More can be added on the dashboard.
       CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-}
+      # How many proxies stand in front of Core (a TLS terminator such as the
+      # Caddy in Caddyfile.example is one). Core reads the caller's address
+      # that many places from the right of X-Forwarded-For; 0 = Core faces the
+      # network and the socket is the caller. Wrong in either direction is a
+      # hole: too low and every caller looks like the proxy (the dashboard
+      # says so, and anonymous requests then go unlimited); too high and a
+      # caller picks their own address. With a proxy, close the direct way
+      # past it too (CORE_BIND / the host firewall).
+      TRUSTED_PROXY_HOPS: ${TRUSTED_PROXY_HOPS:-0}
+      # Which network (ASN) each address belongs to, for plugins that limit
+      # per network (X-ApiCoreX-Client-ASN). An iptoasn.com ip2asn file in
+      # ASN_DIR on the host (`make asn` fetches it; public domain); Core
+      # re-reads it when it changes. Missing = no ASN, everything else works.
+      ASN_DB_PATH: /asn/ip2asn-combined.tsv.gz
       # Where a browser with no session is sent. A path on this origin, not a
       # URL. Empty keeps the JSON 401 an API client expects, which is also what
       # a person navigating to a page would get.
@@ -150,6 +165,7 @@ services:
       - "host.docker.internal:host-gateway"
     volumes:
       - coredata:/data
+      - ${ASN_DIR:-./data/asn}:/asn:ro
 
 volumes:
   pgdata:

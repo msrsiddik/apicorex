@@ -1,4 +1,4 @@
-.PHONY: proto build test run dev
+.PHONY: proto build test run dev asn
 
 proto:
 	protoc \
@@ -24,3 +24,13 @@ run:
 dev:
 	@test -f .env.dev || (echo "no .env.dev — copy .env.dev.example and fill it in"; exit 1)
 	@set -a; . ./.env.dev; set +a; air
+
+# asn fetches the iptoasn.com address-to-network table (public domain, updated
+# daily) into ASN_DIR. Written beside the old one and renamed over it, so a
+# running Core never reads half a file; it notices the change by itself.
+ASN_DIR ?= data/asn
+asn:
+	@mkdir -p $(ASN_DIR)
+	curl -fsSL -o $(ASN_DIR)/.ip2asn.tmp https://iptoasn.com/data/ip2asn-combined.tsv.gz
+	gzip -t $(ASN_DIR)/.ip2asn.tmp
+	mv $(ASN_DIR)/.ip2asn.tmp $(ASN_DIR)/ip2asn-combined.tsv.gz

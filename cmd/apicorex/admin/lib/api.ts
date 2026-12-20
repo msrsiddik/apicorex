@@ -148,7 +148,11 @@ async function adminJSON<T>(method: string, path: string, body?: unknown): Promi
     /* no body */
   }
   if (!res.ok) {
-    throw new Error(out && out.error ? out.error : `request failed (${res.status})`);
+    let msg = out && out.error ? out.error : `request failed (${res.status})`;
+    // A refusal that names what is in the way says so in the message.
+    const details = (out?.still_on_shared ?? out?.failing) as string[] | undefined;
+    if (Array.isArray(details) && details.length > 0) msg += `: ${details.join("; ")}`;
+    throw new Error(msg);
   }
   return out as T;
 }
@@ -461,6 +465,7 @@ export interface PluginKeysView {
   registered: boolean;
   auth: "own" | "shared" | "";
   keys: PluginKey[];
+  internal_calls?: Record<string, number>;
 }
 
 export function fetchKeys(): Promise<{ accept_shared: boolean; plugins: PluginKeysView[] }> {
@@ -477,6 +482,148 @@ export function revokeKey(plugin: string, id: number): Promise<void> {
 
 export function setSharedKey(accept: boolean, force = false): Promise<{ accept_shared: boolean }> {
   return adminJSON("PUT", "/_core/admin/shared-key", { accept, force });
+}
+
+// ── Header signing ──────────────────────────────────────────────────────────
+
+export interface SigningKeyInfo {
+  kid: string;
+  created_at: string;
+  previous_kid?: string;
+  grace_until?: string;
+}
+
+export interface SigningPluginView {
+  plugin: string;
+  mode: "" | "report" | "enforce";
+  verified: number;
+  failed: number;
+  last_failure?: string;
+  verifies: boolean;
+}
+
+export interface HeaderSigningView {
+  mode: "report" | "enforce";
+  signing: boolean;
+  persisted: boolean;
+  key?: SigningKeyInfo;
+  plugins: SigningPluginView[];
+}
+
+export function fetchHeaderSigning(): Promise<HeaderSigningView> {
+  return adminJSON("GET", "/_core/admin/header-signing");
+}
+
+export function setHeaderSigningMode(mode: "report" | "enforce", force = false): Promise<{ mode: string }> {
+  return adminJSON("PUT", "/_core/admin/header-signing/mode", { mode, force });
+}
+
+export function rotateHeaderSigningKey(): Promise<{ key: SigningKeyInfo }> {
+  return adminJSON("POST", "/_core/admin/header-signing/rotate");
+}
+
+// ── Browser origins (CORS) ──────────────────────────────────────────────────
+
+export interface CORSView {
+  // Fixed by the deployment (CORS_ALLOWED_ORIGINS); not removable here.
+  env: string[];
+  // Saved on this dashboard.
+  saved: string[];
+  // What Core answers now; empty means no cross-origin browser access.
+  effective: string[];
+  // "*" is listed: any origin may read, never with credentials.
+  any: boolean;
+}
+
+export function fetchCORS(): Promise<CORSView> {
+  return adminJSON("GET", "/_core/admin/cors");
+}
+
+export function saveCORS(origins: string[]): Promise<CORSView> {
+  return adminJSON("PUT", "/_core/admin/cors", { origins });
+}
+
+// ── Security headers (CSP, HSTS) ────────────────────────────────────────────
+
+export interface CSPViolation {
+  directive: string;
+  blocked: string;
+  page: string;
+  sample?: string;
+  count: number;
+  first_seen: string;
+  last_seen: string;
+}
+
+export interface SecurityHeadersView {
+  csp_mode: "report" | "enforce" | "off";
+  hsts: string;
+  default_hsts: string;
+  violations: CSPViolation[];
+  dropped: number;
+  // Violations reported in the last hour.
+  recent: number;
+}
+
+export function fetchSecurityHeaders(): Promise<SecurityHeadersView> {
+  return adminJSON("GET", "/_core/admin/security-headers");
+}
+
+export function saveSecurityHeaders(body: { csp_mode?: string; hsts?: string; force?: boolean }): Promise<SecurityHeadersView> {
+  return adminJSON("PUT", "/_core/admin/security-headers", body);
+}
+
+export function clearCSPReports(): Promise<{ success: boolean }> {
+  return adminJSON("DELETE", "/_core/admin/security-headers/reports");
+}
+
+// ── Address limits (flood guard) ────────────────────────────────────────────
+
+export interface FloodGuardSettings {
+  enabled: boolean;
+  // Anonymous requests per second one address may keep up, and how many at once.
+  rate: number;
+  burst: number;
+  // Wrong dashboard keys one address may send per login_window (e.g. "15m0s").
+  login_failures: number;
+  login_window: string;
+}
+
+export interface FloodRefusal {
+  ip: string;
+  asn?: number;
+  asn_name?: string;
+  kind: "requests" | "login";
+  count: number;
+  last: string;
+}
+
+export interface FloodGuardView {
+  settings: FloodGuardSettings;
+  defaults: FloodGuardSettings;
+  refusals: FloodRefusal[];
+  dropped: number;
+  // Anonymous requests let through uncounted: they came through a proxy Core
+  // was not told about (TRUSTED_PROXY_HOPS=0), so the address was the proxy's.
+  unattributed: number;
+  proxy_hops: number;
+  asn_ranges_v4: number;
+  asn_ranges_v6: number;
+  your_ip: string;
+  your_asn: number;
+  your_asn_name: string;
+}
+
+export function fetchFloodGuard(): Promise<FloodGuardView> {
+  return adminJSON("GET", "/_core/admin/flood-guard");
+}
+
+export function saveFloodGuard(body: FloodGuardSettings): Promise<{ settings: FloodGuardSettings }> {
+  return adminJSON("PUT", "/_core/admin/flood-guard", body);
+}
+
+export function clearFloodRefusals(): Promise<{ success: boolean }> {
+  return adminJSON("DELETE", "/_core/admin/flood-guard/refusals");
 }
 
 // ── Store snapshots ─────────────────────────────────────────────────────────

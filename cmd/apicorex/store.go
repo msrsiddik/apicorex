@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/msrsiddik/apicorex/internal/headersig"
 	"github.com/msrsiddik/apicorex/internal/snapshots"
 	"github.com/msrsiddik/apicorex/internal/store"
 )
@@ -169,4 +170,35 @@ func runStoreCommand(args []string) int {
 	default:
 		return usage()
 	}
+}
+
+// headerSigner loads Core's header-signing key from the store, creating it on
+// first start. When the store cannot keep or open it — no master key, or one
+// that does not open the stored key — Core signs with a key made for this
+// process rather than refusing to start: plugins learn it on their next
+// heartbeat, and the dashboard says it is not persisted and cannot rotate it.
+// Routing must not stop over a signing key.
+func headerSigner(ctx context.Context, st *store.Store) (*headersig.Holder, store.SigningKeyInfo, bool) {
+	h := &headersig.Holder{}
+	s, info, err := st.HeaderSigner(ctx)
+	if err == nil {
+		h.Set(s)
+		log.Printf("[core] signing plugin headers with key %s", info.KID)
+		return h, info, true
+	}
+	if errors.Is(err, store.ErrNoMasterKey) {
+		log.Println("[warn] CORE_MASTER_KEY not set — header signing key lives in memory only and changes on every restart")
+	} else {
+		log.Printf("[error] header signing key in the store cannot be used (%v) — signing with a key in memory only", err)
+	}
+	priv, err := headersig.GenerateKey()
+	if err != nil {
+		log.Fatalf("header signing key: %v", err)
+	}
+	s, err = headersig.NewSigner(priv)
+	if err != nil {
+		log.Fatalf("header signing key: %v", err)
+	}
+	h.Set(s)
+	return h, store.SigningKeyInfo{KID: s.KID(), CreatedAt: time.Now().UTC()}, false
 }

@@ -88,6 +88,8 @@ type Introspector struct {
 	reg       baseURLLookup
 	pluginKey string
 	client    *http.Client
+	// auth, when set, replaces the bare shared key (see CallAuth).
+	auth *CallAuth
 
 	mu    sync.Mutex
 	cache map[string]cacheEntry
@@ -198,7 +200,7 @@ func (i *Introspector) fetchPlatform(ctx context.Context, rawToken string) (*Ide
 		return nil, ErrUnavailable
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-Plugin-Key", i.pluginKey)
+	i.authenticate(req, body)
 
 	resp, err := i.client.Do(req)
 	if err != nil {
@@ -232,7 +234,7 @@ func (i *Introspector) fetch(ctx context.Context, tokenHash, actingUserID string
 		return nil, ErrUnavailable
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-Plugin-Key", i.pluginKey)
+	i.authenticate(req, body)
 
 	resp, err := i.client.Do(req)
 	if err != nil {
@@ -257,4 +259,16 @@ func (i *Introspector) fetch(ctx context.Context, tokenHash, actingUserID string
 	default:
 		return nil, ErrUnavailable
 	}
+}
+
+// SetCallAuth makes i sign its calls to Identity (see CallAuth) instead of
+// sending the shared key alone.
+func (i *Introspector) SetCallAuth(a *CallAuth) { i.auth = a }
+
+func (i *Introspector) authenticate(req *http.Request, body []byte) {
+	if i.auth != nil {
+		i.auth.apply(req, "identity", body)
+		return
+	}
+	req.Header.Set("X-Plugin-Key", i.pluginKey)
 }

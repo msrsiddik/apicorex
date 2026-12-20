@@ -9,10 +9,14 @@ import (
 	"net/http"
 	"sort"
 	"strconv"
+	"sync"
 
 	"github.com/gin-gonic/gin"
+	"github.com/msrsiddik/apicorex/internal/clientaddr"
 	"github.com/msrsiddik/apicorex/internal/config"
+	"github.com/msrsiddik/apicorex/internal/headersig"
 	"github.com/msrsiddik/apicorex/internal/registry"
+	"github.com/msrsiddik/apicorex/internal/secheaders"
 	"github.com/msrsiddik/apicorex/internal/store"
 )
 
@@ -42,6 +46,21 @@ type Handlers struct {
 	snaps    Snapshots  // nil when store snapshots are off
 	prot     Protection // nil until SetProtection
 	protBase config.Limits
+
+	// Header signing (headersig.go); sigMu guards sigInfo, which a rotation
+	// replaces.
+	sigHolder    *headersig.Holder
+	sigMu        sync.Mutex
+	sigInfo      store.SigningKeyInfo
+	sigPersisted bool
+
+	// Browser-origin allowlist (cors.go).
+	cors corsState
+
+	// Security headers and CSP reports (secheaders.go).
+	secHdr     *secheaders.Headers
+	secReports *secheaders.Reports
+	flood      floodState
 }
 
 // New builds the handlers.
@@ -59,6 +78,10 @@ func (h *Handlers) Mount(admin *gin.RouterGroup) {
 	admin.GET("/settings", h.listSettings)
 	admin.GET("/settings/:plugin/history", h.settingsHistory)
 	admin.GET("/keys", h.listKeys)
+	admin.GET("/header-signing", h.getHeaderSigning)
+	admin.GET("/cors", h.getCORS)
+	admin.GET("/security-headers", h.getSecurityHeaders)
+	admin.GET("/flood-guard", h.getFloodGuard)
 	admin.GET("/store/snapshots", h.listSnapshots)
 	admin.GET("/protection", h.listProtection)
 	admin.GET("/protection/:plugin/history", h.protectionHistory)
@@ -74,6 +97,13 @@ func (h *Handlers) Mount(admin *gin.RouterGroup) {
 	w.POST("/keys/:plugin", h.issueKey)
 	w.DELETE("/keys/:plugin/:id", h.revokeKey)
 	w.PUT("/shared-key", h.setSharedKey)
+	w.PUT("/cors", h.setCORS)
+	w.PUT("/security-headers", h.setSecurityHeaders)
+	w.DELETE("/security-headers/reports", h.clearCSPReports)
+	w.PUT("/flood-guard", h.setFloodGuard)
+	w.DELETE("/flood-guard/refusals", h.clearFloodRefusals)
+	w.PUT("/header-signing/mode", h.setHeaderSigningMode)
+	w.POST("/header-signing/rotate", h.rotateHeaderSigningKey)
 	w.POST("/store/snapshots", h.takeSnapshot)
 	w.PUT("/protection/:plugin", h.saveProtection)
 	w.DELETE("/protection/:plugin", h.removeProtection)
@@ -96,7 +126,7 @@ func (h *Handlers) requireWritable(c *gin.Context) {
 // actor names who made a change. The dashboard has one shared key, not
 // accounts, so the address is the most there is to tell one session from
 // another.
-func actor(c *gin.Context) string { return "dashboard@" + c.ClientIP() }
+func actor(c *gin.Context) string { return "dashboard@" + clientaddr.IPOf(c) }
 
 // fail maps store errors onto status codes, keeping their messages: they say
 // which field was wrong, or that the master key is missing, which is exactly

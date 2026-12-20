@@ -7,6 +7,10 @@ import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { relativeTime } from "@/lib/utils";
 import { KeyRound, ShieldOff, ShieldCheck } from "lucide-react";
+import HeaderSigningCard from "@/components/HeaderSigningCard";
+import CORSCard from "@/components/CORSCard";
+import SecurityHeadersCard from "@/components/SecurityHeadersCard";
+import FloodGuardCard from "@/components/FloodGuardCard";
 
 // The Jenkins credential a plugin's key goes into. One per plugin, so that a
 // plugin's deploy can hold its own key and nobody else's.
@@ -57,7 +61,7 @@ export default function KeysPanel() {
       await setSharedKey(accept);
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
-      if (!accept && msg.includes("still use the shared key")) {
+      if (!accept && msg.includes("still in use")) {
         if (!window.confirm(`${msg}.\n\nTurn the shared key off anyway?`)) return;
         try {
           await setSharedKey(false, true);
@@ -132,12 +136,21 @@ export default function KeysPanel() {
             </div>
           </div>
 
+          <HeaderSigningCard />
+
+          <CORSCard />
+
+          <SecurityHeadersCard />
+
+          <FloodGuardCard />
+
           <div className="rounded-xl border bg-card">
             <table className="w-full text-sm">
               <thead>
                 <tr className="text-left text-xs text-muted-foreground">
                   <th className="px-5 py-2 font-medium">Plugin</th>
                   <th className="py-2 pr-3 font-medium">Running with</th>
+                  <th className="py-2 pr-3 font-medium">Its internal routes called by</th>
                   <th className="py-2 pr-3 font-medium">Keys</th>
                   <th />
                 </tr>
@@ -153,6 +166,21 @@ export default function KeysPanel() {
                         <Badge variant="ok">its own key</Badge>
                       ) : (
                         <Badge variant="warn">shared key</Badge>
+                      )}
+                    </td>
+                    <td className="py-2.5 pr-3 text-xs">
+                      {!p.internal_calls ? (
+                        <span className="text-muted-foreground">not reported</span>
+                      ) : (
+                        <div className="flex flex-wrap gap-1">
+                          {Object.entries(p.internal_calls)
+                            .sort(([a], [b]) => a.localeCompare(b))
+                            .map(([who, n]) => (
+                              <Badge key={who} variant={who === "shared" ? "warn" : who === "refused" ? "danger" : "outline"}>
+                                {who === "shared" ? "shared key" : who} · {n}
+                              </Badge>
+                            ))}
+                        </div>
                       )}
                     </td>
                     <td className="py-2.5 pr-3">

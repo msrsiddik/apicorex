@@ -23,10 +23,12 @@ import (
 	"github.com/google/uuid"
 	"github.com/msrsiddik/apicorex/internal/auth"
 	"github.com/msrsiddik/apicorex/internal/config"
+	"github.com/msrsiddik/apicorex/internal/headersig"
 	"github.com/msrsiddik/apicorex/internal/manifest"
 	"github.com/msrsiddik/apicorex/internal/middleware"
 	"github.com/msrsiddik/apicorex/internal/protection"
 	"github.com/msrsiddik/apicorex/internal/registry"
+	"github.com/msrsiddik/apicorex/internal/secheaders"
 	"github.com/msrsiddik/apicorex/internal/tracing"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -69,7 +71,15 @@ type Dispatcher struct {
 	// limits resolves a plugin's limits by name: from cfg until
 	// SetLimitsSource points it at the store.
 	limits LimitsSource
+
+	// signer signs the injected headers of every proxied request; nil
+	// signs nothing (see SetHeaderSigner).
+	signer *headersig.Holder
 }
+
+// SetHeaderSigner makes every proxied request carry Core's signature over
+// its X-ApiCoreX-* headers, from whatever signer h holds at the time.
+func (d *Dispatcher) SetHeaderSigner(h *headersig.Holder) { d.signer = h }
 
 // LimitsSource resolves a plugin's protection limits by name. ownRate reports
 // that its rate is its own rather than inherited: a public plugin without one
@@ -125,6 +135,16 @@ func (d *Dispatcher) ProxyFor(target *url.URL) *httputil.ReverseProxy {
 			req.URL.Host = target.Host
 			req.Host = target.Host
 			// path is left as-is — plugins serve the same paths Core routes
+		},
+		// CORS is Core's alone (middleware.CORS, from the allowlist). A plugin
+		// answering with its own Access-Control-* headers would add a second
+		// Allow-Origin — or, alone, open the plugin's routes to any site.
+		// The browser security headers likewise (secheaders), apart from a
+		// plugin's own Content-Security-Policy, which only narrows Core's.
+		ModifyResponse: func(resp *http.Response) error {
+			stripCORSHeaders(resp.Header)
+			secheaders.StripPluginHeaders(resp.Header)
+			return nil
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			if errors.Is(context.Cause(r.Context()), errUpstreamTimeout) {
@@ -584,6 +604,18 @@ func (d *Dispatcher) Dispatch(c *gin.Context) {
 	}
 	middleware.InjectTenantHeaders(c, schema, nav)
 
+	// Signed last, over everything Core injected, for this plugin only: a
+	// plugin that verifies can then refuse a request that did not come
+	// through here, and one captured on its way to another plugin.
+	if s := d.signer.Get(); s != nil {
+		if err := s.Sign(c.Request, plugin); err != nil {
+			log.Printf("[proxy] signing headers for %s: %v", plugin, err)
+			protection.RequestsRejected.WithLabelValues(plugin, "sign").Inc()
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "could not sign the request"})
+			return
+		}
+	}
+
 	tenantID := c.Request.Header.Get(middleware.HeaderTenantID)
 
 	// start a span for the proxied request; propagate trace context to the plugin
@@ -737,4 +769,13 @@ func wantsNav(c *gin.Context) bool {
 		return false
 	}
 	return strings.Contains(c.Request.Header.Get("Accept"), "text/html")
+}
+
+// stripCORSHeaders removes every Access-Control-* header a plugin sent.
+func stripCORSHeaders(h http.Header) {
+	for k := range h {
+		if strings.HasPrefix(k, "Access-Control-") {
+			delete(h, k)
+		}
+	}
 }

@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -17,7 +18,10 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	"github.com/msrsiddik/apicorex/internal/clientaddr"
 	"github.com/msrsiddik/apicorex/internal/dispatcher"
+	"github.com/msrsiddik/apicorex/internal/floodguard"
+	"github.com/msrsiddik/apicorex/internal/headersig"
 	"github.com/msrsiddik/apicorex/internal/manifest"
 	"github.com/msrsiddik/apicorex/internal/openapi"
 	"github.com/msrsiddik/apicorex/internal/protection"
@@ -42,6 +46,52 @@ type Handlers struct {
 	// those endpoints answering 503 and heartbeats carrying neither, which is
 	// what tests of the routing side need.
 	store *store.Store
+	// signing is Core's header-signing key, advertised to plugins so they can
+	// verify what the dispatcher signs. nil advertises nothing.
+	signing *headersig.Holder
+	// flood limits wrong dashboard secrets per address. nil leaves the
+	// login unlimited, which only tests do.
+	flood *floodguard.Guard
+}
+
+// SetFloodGuard limits wrong dashboard secrets per address.
+func (h *Handlers) SetFloodGuard(g *floodguard.Guard) { h.flood = g }
+
+// SetHeaderSigner advertises h's public keys, and the mode in the store, to
+// every plugin on register and heartbeat.
+func (h *Handlers) SetHeaderSigner(hs *headersig.Holder) { h.signing = hs }
+
+// signingAdvert is what a plugin is told about header signing, or nil when
+// Core signs nothing.
+func (h *Handlers) signingAdvert(ctx context.Context) *headersig.Advert {
+	s := h.signing.Get()
+	if s == nil {
+		return nil
+	}
+	mode := headersig.ModeReport
+	if h.store != nil {
+		m, err := h.store.HeaderSigningMode(ctx)
+		if err != nil {
+			log.Printf("[controlplane] header signing mode: %v", err)
+		}
+		mode = m
+	}
+	return &headersig.Advert{Mode: mode, Keys: s.PublicKeys()}
+}
+
+// addAcceptShared tells a plugin whether the shared PLUGIN_API_KEY is still
+// accepted, so the dashboard's one switch also closes plugins' internal
+// routes to it. Said only when Core has a store to read the switch from.
+func (h *Handlers) addAcceptShared(ctx context.Context, resp gin.H) {
+	if h.store == nil {
+		return
+	}
+	accept, err := h.store.AcceptSharedKey(ctx)
+	if err != nil {
+		log.Printf("[controlplane] accept-shared-key: %v", err)
+		return
+	}
+	resp["accept_shared_key"] = accept
 }
 
 // SetStore connects the config store. Call it before Mount.
@@ -208,9 +258,26 @@ func (h *Handlers) login(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"token": token})
 		return
 	}
+	// Guessing the dashboard secret costs one request per guess without
+	// this; with it an address gets a few wrong tries, then waits.
+	addr := clientaddr.Of(c)
+	if h.flood != nil {
+		if wait := h.flood.LoginWait(addr); wait > 0 {
+			log.Printf("[controlplane] dashboard: login refused from %s — too many wrong secrets", addr.IP)
+			c.Header("Retry-After", strconv.Itoa(int(math.Ceil(wait.Seconds()))))
+			c.JSON(http.StatusTooManyRequests, gin.H{"error": "too many wrong keys from this address: try again later", "code": "rate_limited"})
+			return
+		}
+	}
 	if subtle.ConstantTimeCompare([]byte(req.Key), []byte(h.apicorexSecret)) != 1 {
+		if h.flood != nil {
+			h.flood.LoginFailed(addr)
+		}
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid key"})
 		return
+	}
+	if h.flood != nil {
+		h.flood.LoginSucceeded(addr)
 	}
 	log.Printf("[controlplane] dashboard: login")
 	token := h.sessionSigner.issue("dashboard")
@@ -393,7 +460,12 @@ func (h *Handlers) register(c *gin.Context) {
 
 	protection.PluginsRegistered.Set(float64(len(h.reg.List())))
 	log.Printf("[controlplane] registered %s (%s) at %s — %d routes", m.Name, pluginID, req.BaseURL, len(m.Routes))
-	c.JSON(http.StatusOK, gin.H{"plugin_id": pluginID, "plugin_token": token})
+	resp := gin.H{"plugin_id": pluginID, "plugin_token": token}
+	if adv := h.signingAdvert(c.Request.Context()); adv != nil {
+		resp["header_signing"] = adv
+	}
+	h.addAcceptShared(c.Request.Context(), resp)
+	c.JSON(http.StatusOK, resp)
 }
 
 // heartbeat keeps a plugin registered, and is the channel Core talks back on.
@@ -414,6 +486,11 @@ func (h *Handlers) heartbeat(c *gin.Context) {
 		SettingsLoaded  bool     `json:"settings_loaded"`
 		SettingsVersion int64    `json:"settings_version"`
 		SettingsFromEnv []string `json:"settings_from_env"`
+		// How the plugin checks Core's header signature. Absent from a
+		// plugin that does not.
+		HeaderSigning *registry.SigningState `json:"header_signing"`
+		// Who has called the plugin's internal routes, by caller.
+		InternalCalls map[string]int64 `json:"internal_calls"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid body"})
@@ -427,7 +504,17 @@ func (h *Handlers) heartbeat(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "plugin not found"})
 		return
 	}
+	if req.HeaderSigning != nil {
+		h.reg.ReportSigning(req.PluginID, *req.HeaderSigning)
+	}
+	if req.InternalCalls != nil {
+		h.reg.ReportInternalCalls(req.PluginID, req.InternalCalls)
+	}
 	resp := gin.H{"acknowledged": true}
+	if adv := h.signingAdvert(c.Request.Context()); adv != nil {
+		resp["header_signing"] = adv
+	}
+	h.addAcceptShared(c.Request.Context(), resp)
 	entry, ok := h.reg.Get(req.PluginID)
 	if !ok || h.store == nil || store.ValidatePluginName(entry.Info.PluginName) != nil {
 		c.JSON(http.StatusOK, resp)

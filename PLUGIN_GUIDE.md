@@ -350,7 +350,173 @@ trust none of them, so its own accessor reports the socket, and to read the
 chain yourself as above. Go plugins using `apicorex-plugin-go` get this from
 `plugin.ClientIP(c)`; every other plugin has to do it itself.
 
+**Simpler, where the signature is checked:** Core does that arithmetic itself
+(it is told the number of proxies in front of it, `TRUSTED_PROXY_HOPS`) and
+sends the result in two signed headers:
+
+| Header | Value |
+|---|---|
+| `X-ApiCoreX-Client-IP` | the caller's address, as Core read it |
+| `X-ApiCoreX-Client-ASN` | the network (autonomous system number) announcing it; absent when Core has no ASN data or the address is in none |
+
+Read them only from a request whose `X-ApiCoreX-Signature` you verified —
+like every `X-ApiCoreX-*` header, they are Core's only then.
+`apicorex-plugin-go`'s `ClientIP(c)` prefers the signed one, and `ClientASN(c)`
+returns the network.
+
+The network is for a lane that wants a limit across many addresses — an SMS
+code sent to whoever asks, where a fraud ring rotates addresses inside one
+hosting provider. Never limit ordinary traffic per network: one mobile
+operator's ASN is millions of people.
+
+Core itself limits **anonymous** requests per address (a flood guard,
+generous, since an address is often a whole office or a carrier's NAT) and
+wrong dashboard keys per address; signed-in traffic counts against plugin and
+tenant limits. The numbers are on the dashboard (API keys → Address limits).
+
+### Signed headers — `X-ApiCoreX-Signature`
+
+Core strips a client's `X-ApiCoreX-*` headers, but that only protects requests
+that pass through Core. Anything that can reach your port directly — another
+container on the network, a port published by mistake — can send any tenant and
+user it likes. So Core **signs** what it injects, and a plugin that checks the
+signature can refuse everything else.
+
+**Where it applies.** Every request Core proxies to a route in your manifest
+carries the header, public routes included. Routes Core never proxies (your
+`/internal/*` endpoints, `/_apicorex/*`) carry none; authenticate those by the
+caller's key.
+
+**The keys.** Ed25519. Core sends its public keys, and a mode, in the reply to
+register and to every heartbeat:
+
+```json
+"header_signing": {
+  "mode": "report",
+  "keys": [{"kid": "a990e65e84fe6805", "public_key": "<32 bytes, base64url, no padding>"}]
+}
+```
+
+Replace your whole key set with each reply: after a rotation Core advertises
+the new key at once, keeps signing with the old one for 45 seconds, and stops
+advertising the old one 45 seconds after that. A key you keep longer than Core
+advertises it is a key that may have leaked.
+
+**The header.**
+
+    X-ApiCoreX-Signature: v1;kid=<kid>;ts=<unix seconds>;nonce=<base64url>;h=<names>;sig=<base64url>
+
+`h` is the comma-separated, lower-cased, sorted list of the `X-ApiCoreX-*`
+headers Core signed (never the signature itself). `sig` is the Ed25519
+signature over these lines, each ending in `\n`:
+
+    v1
+    <kid>
+    <ts>
+    <nonce>
+    <your plugin name, as in your manifest>
+    <HTTP method>
+    <request target exactly as on the request line: path and query, still percent-encoded>
+    <name>:<value>      one line per name in h, in that order
+
+A header value is as your HTTP parser hands it over (surrounding spaces and
+tabs trimmed). A header named in `h` must be present exactly once.
+
+**Checking it.** Refuse with `401` (in enforce mode) when:
+
+- the header is missing, appears twice, or does not parse;
+- `kid` is not among the keys from Core's last reply;
+- `ts` is more than 60 seconds from your clock, either way;
+- a name in `h` is missing or repeated on the request, or the signature does not verify;
+- you have accepted this `nonce` before (keep them for two minutes).
+
+Then **delete every `X-ApiCoreX-*` header not named in `h`**: it was added
+after Core signed.
+
+**Modes.** `report`: check, count and log, but serve — the rollout state, so a
+plugin that cannot verify yet shows up on the dashboard instead of breaking.
+`enforce`: refuse. The operator switches it on the dashboard (*API keys →
+Header signing*), which also shows, per plugin, what it reported. A plugin may
+be stricter than Core asks — never looser.
+
+**Reporting.** Add this to your heartbeat so the dashboard can show it:
+
+```json
+"header_signing": {"mode": "enforce", "verified": 1234, "failed": 2, "last_failure": "bad signature"}
+```
+
+A plugin that sends nothing is shown as not verifying: enforce mode does not
+protect it.
+
+Go plugins using `apicorex-plugin-go` get all of this on `Handle`/`GET`/…/`Static`
+routes; `APICOREX_HEADER_SIGNING=enforce` in a plugin's environment enforces
+whatever Core asks.
+
+### Internal routes — who may call them
+
+Routes Core never proxies (`/internal/*`) are called directly, by Core or by
+other plugins. Each such route should name who may call it, and check it:
+
+- **Core** proves itself by the same signature, with audience = your plugin
+  name, on a request that also carries `X-ApiCoreX-Content-SHA256` (hex sha256
+  of the body, signed with the rest). Check the signature as above, then that
+  the body hashes to it. Core does this for Identity's `/internal/introspect`
+  and `/internal/resolve-domain`.
+- **A plugin** presents `X-Plugin-Key`, a key that you hold for it in your
+  `PLUGIN_KEYS` setting (`name=key` pairs, 16+ characters each) and it holds in
+  a setting of its own. The key names the caller; refuse a caller the route does
+  not list with `403`.
+- **The shared `PLUGIN_API_KEY`** names nobody. Accept it only while Core's
+  register/heartbeat reply says `"accept_shared_key": true` — the dashboard's
+  switch (*API keys*) — so one switch retires it everywhere.
+
+Report who called you on the heartbeat, so the dashboard can tell when the
+shared key is no longer used:
+
+```json
+"internal_calls": {"core": 120, "schoolyze": 33, "shared": 0, "refused": 2}
+```
+
+`apicorex-plugin-go` does all of this with `InternalFrom(method, path, callers,
+handler)` (`"core"`, plugin names, or `"*"` for any plugin with a key) and
+`Caller(c)`.
+
 ---
+
+### Browser security headers and the CSP nonce
+
+Core sets the browser security headers on every response, its own and every
+plugin's: `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`,
+`Referrer-Policy: strict-origin-when-cross-origin`, a `Permissions-Policy` that
+turns off camera, microphone, geolocation, payment and USB, and
+`Cross-Origin-Opener-Policy: same-origin-allow-popups`; on https,
+`Strict-Transport-Security`. A plugin's own copies of these are dropped, as are
+its `Access-Control-*` headers (CORS is Core's alone, see `CORS_ALLOWED_ORIGINS`).
+
+Core also sends a nonce-based Content-Security-Policy:
+
+```
+default-src 'self'; script-src 'self' 'nonce-<n>' 'unsafe-eval';
+style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:;
+font-src 'self' data:; connect-src 'self'; media-src 'self' blob:;
+object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none';
+report-uri /_core/csp-report
+```
+
+The nonce is new on every request and reaches the plugin in
+`X-ApiCoreX-CSP-Nonce` (covered by Core's signature). **Put it on every
+`<script>` a page writes** — `<script nonce="…" src="/app.js">` and inline ones
+alike. A script file from this origin works without it today, but give it one
+anyway. Inline event handlers (`onclick="…"`) are never allowed: attach them from
+a script. `'unsafe-eval'` is there for Alpine.js and htmx's `hx-on` until they
+move to their CSP builds.
+
+The policy starts as report-only: browsers report what it would have blocked
+to `/_core/csp-report`, and the dashboard (API keys → Content-Security-Policy)
+lists those reports and switches to enforce once none come in. A plugin may
+send its own `Content-Security-Policy` as well, for example `sandbox` on an
+uploaded SVG. It is kept, and since a browser enforces both policies, it can
+only narrow Core's.
 
 ## Money — integer, smallest unit, always
 

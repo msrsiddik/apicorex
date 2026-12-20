@@ -63,34 +63,49 @@ func main() {
 	injector := openapi.NewInjector()
 	disp := dispatcher.New(reg, cb, bh, cfg)
 	disp.SetLimitsSource(storeLimits(st, cfg))
+	sigHolder, sigInfo, sigPersisted := headerSigner(ctx0, st)
+	disp.SetHeaderSigner(sigHolder)
 
-	// Device tokens are resolved via Identity's /internal/introspect, guarded by
-	// the shared PLUGIN_API_KEY. Without it auth is disabled (dev only).
-	var introspector *auth.Introspector
-	var domainResolver *auth.DomainResolver
-	if pluginAPIKey != "" {
-		introspector = auth.NewIntrospector(reg, pluginAPIKey)
-		// Custom-domain routing (a tenant's own domain, no path prefix) shares
-		// the same plugin-to-plugin trust as introspection — see
-		// resolveCustomDomain in server/http.go.
-		domainResolver = auth.NewDomainResolver(reg, pluginAPIKey)
-	} else {
-		log.Println("[warn] PLUGIN_API_KEY not set — auth middleware disabled")
-	}
+	// Device tokens are resolved via Identity's /internal/introspect, and
+	// custom domains via /internal/resolve-domain. Core proves itself there by
+	// its header signature; the shared PLUGIN_API_KEY goes along only while
+	// the dashboard still accepts it, for an Identity that cannot check the
+	// signature yet. Auth is therefore on whether or not PLUGIN_API_KEY is
+	// set — it used to be off without it, and retiring the shared key must not
+	// quietly open every route.
+	callAuth := &auth.CallAuth{Signer: sigHolder, SharedKey: pluginAPIKey, SharedOK: func() bool {
+		accept, err := st.AcceptSharedKey(context.Background())
+		return err != nil || accept
+	}}
+	introspector := auth.NewIntrospector(reg, pluginAPIKey)
+	introspector.SetCallAuth(callAuth)
+	// Custom-domain routing (a tenant's own domain, no path prefix) shares the
+	// same trust as introspection — see resolveCustomDomain in server/http.go.
+	domainResolver := auth.NewDomainResolver(reg, pluginAPIKey)
+	domainResolver.SetCallAuth(callAuth)
 
 	if apicorexSecret == "" {
 		log.Println("[warn] APICOREX_SECRET not set — gateway dashboard login disabled")
 	}
 	cpHandlers := controlplane.New(reg, disp, injector, pluginAPIKey, allowlist, pluginAPIKey, apicorexSecret)
 	cpHandlers.SetStore(st)
+	cpHandlers.SetHeaderSigner(sigHolder)
 	snaps := newSnapshots(st)
 	admin := adminapi.New(st, reg, cpHandlers.LoginEnabled(), adminapi.PgxProber{})
 	if snaps != nil {
 		admin.SetSnapshots(snaps)
 	}
 	admin.SetProtection(cfg.Default, disp)
+	admin.SetHeaderSigning(sigHolder, sigInfo, sigPersisted)
+	corsPolicy, corsEnv := corsPolicy(ctx0, st)
+	admin.SetCORS(corsPolicy, corsEnv)
+	secHeaders, cspReports := securityHeaders(ctx0, st)
+	admin.SetSecurityHeaders(secHeaders, cspReports)
+	addrs := clientAddrs(ctx0)
+	flood := floodGuard(ctx0, st)
+	admin.SetFloodGuard(flood, addrs)
 	cpHandlers.MountAdmin(admin.Mount)
-	httpSrv := server.NewHTTP(reg, disp, injector, introspector, domainResolver, cpHandlers, serveDashboard, httpAddr)
+	httpSrv := server.NewHTTP(reg, disp, injector, introspector, domainResolver, cpHandlers, serveDashboard, httpAddr, corsPolicy, secHeaders, cspReports, addrs, flood)
 
 	// The gate a reverse proxy asks before issuing a certificate for a hostname
 	// nobody configured — see server/ondemand.go. Empty (the default) means the

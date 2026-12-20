@@ -157,11 +157,14 @@ All via environment variables (secrets never hardcoded):
 | `PLUGIN_API_KEY` | — | Shared key plugins present on register; also authenticates Core to Identity's `/internal/introspect` (unset disables auth — dev only) |
 | `PLUGIN_ALLOWLIST` | empty | Comma-separated plugin names allowed to register (empty = allow any, dev) |
 | `APICOREX_SECRET` | empty | Login key for the embedded gateway dashboard (`/dashboard`) and `/docs`; unset disables the login form (dev only — open access) |
-| `CORS_ALLOWED_ORIGINS` | empty | Comma-separated browser origins allowed to call Core; empty = any origin (dev only) |
+| `CORS_ALLOWED_ORIGINS` | empty | Comma-separated browser origins (`scheme://host[:port]`) allowed to call Core from another site, with credentials; `*` lets any site read, never with credentials. Empty = no cross-origin browser access. The dashboard (API keys → Browser origins) adds more without a restart; these stay fixed. Plugins' own `Access-Control-*` headers are dropped — CORS is Core's alone |
+| — | — | Security headers (nosniff, no framing, referrer and permissions policies, COOP, and HSTS on https) are always sent. The Content-Security-Policy is nonce-based and starts report-only; the dashboard (API keys → Content-Security-Policy) shows what browsers report, switches to enforce, and sets the HSTS value (default `max-age=63072000; includeSubDomains`). See PLUGIN_GUIDE.md, "Browser security headers" |
+| `TRUSTED_PROXY_HOPS` | `0` | Proxies in front of Core (Caddy = 1). Core reads the caller's address that many places from the right of `X-Forwarded-For` (0 = the socket), sends it to plugins signed as `X-ApiCoreX-Client-IP`, and limits anonymous requests and wrong dashboard keys per address (dashboard: API keys → Address limits). Too low and every caller looks like the proxy — the dashboard says so and the anonymous limit stands aside; too high and a caller picks their own address |
+| `ASN_DB_PATH` | empty (`/asn/ip2asn-combined.tsv.gz` in compose) | An iptoasn.com address-to-network file (`make asn`, public domain), re-read when it changes; plugins get the caller's network as `X-ApiCoreX-Client-ASN`. Missing = no ASN |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | empty | Enables OpenTelemetry tracing (e.g. Jaeger) |
 | `CONFIG_FILE` | empty | YAML for per-plugin rate/limit overrides — see [config.example.yaml](./config.example.yaml). Copied into the store once per plugin; after that the dashboard decides |
 | `STORE_PATH` | `data/core.db` (`/data/core.db` in the image) | The config store's SQLite file |
-| `CORE_MASTER_KEY` | empty | 32 random bytes, base64 (`openssl rand -base64 32`). Seals secrets in the config store; unset means the dashboard cannot save any |
+| `CORE_MASTER_KEY` | empty | 32 random bytes, base64 (`openssl rand -base64 32`). Seals secrets in the config store, including the key Core signs plugin headers with (PLUGIN_GUIDE.md, "Signed headers"); unset means the dashboard cannot save any, and the signing key lives in memory and changes on every restart |
 | `STORE_SNAPSHOT_INTERVAL` | `24h` | How often the store snapshots itself into `snapshots/` beside the file; `0` turns it off |
 | `STORE_SNAPSHOT_KEEP` | `7` | Snapshots kept |
 | `STORE_BACKUP_REMOTE` | empty | rclone `remote:path` snapshots are copied to (30 daily, 12 monthly kept there), e.g. `gdrive-crypt:core-store` |

@@ -57,6 +57,24 @@ type PluginEntry struct {
 	// key of its own, "shared" for the shared PLUGIN_API_KEY. The dashboard
 	// shows it so the shared key is turned off only once nobody needs it.
 	Auth string
+	// Signing is what the plugin last reported about verifying Core's header
+	// signature. Zero for a plugin that says nothing — one that does not
+	// verify, so turning on enforce does nothing for it.
+	Signing SigningState
+	// InternalCalls is the plugin's count, since it started, of calls to its
+	// internal routes by caller: "core", a plugin's name, "shared" for the
+	// shared PLUGIN_API_KEY, "refused". Nil for a plugin that says nothing.
+	InternalCalls map[string]int64
+}
+
+// SigningState is a plugin's report on header-signature checks since it
+// started: the mode it runs in ("report" or "enforce"), how many proxied
+// requests verified and how many did not, and why the last one failed.
+type SigningState struct {
+	Mode        string `json:"mode"`
+	Verified    int64  `json:"verified"`
+	Failed      int64  `json:"failed"`
+	LastFailure string `json:"last_failure,omitempty"`
 }
 
 // Registry is the in-memory store of registered plugins, keyed by plugin ID.
@@ -138,6 +156,55 @@ func (r *Registry) SetAuth(pluginID, auth string) {
 	if entry, ok := r.plugins[pluginID]; ok {
 		entry.Auth = auth
 	}
+}
+
+// ReportSigning records what a plugin said about header signatures on a
+// heartbeat.
+func (r *Registry) ReportSigning(pluginID string, st SigningState) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if entry, ok := r.plugins[pluginID]; ok {
+		entry.Signing = st
+	}
+}
+
+// ReportInternalCalls records a plugin's internal-route caller counts.
+func (r *Registry) ReportInternalCalls(pluginID string, calls map[string]int64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if entry, ok := r.plugins[pluginID]; ok {
+		entry.InternalCalls = calls
+	}
+}
+
+// InternalCallsByName returns a registered plugin's last internal-route
+// report; nil when it has sent none.
+func (r *Registry) InternalCallsByName(name string) (map[string]int64, bool) {
+	e, found := r.FindByName(name)
+	if !found {
+		return nil, false
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := make(map[string]int64, len(e.InternalCalls))
+	for k, v := range e.InternalCalls {
+		out[k] = v
+	}
+	if e.InternalCalls == nil {
+		out = nil
+	}
+	return out, true
+}
+
+// SigningByName returns a registered plugin's last signing report.
+func (r *Registry) SigningByName(name string) (SigningState, bool) {
+	e, found := r.FindByName(name)
+	if !found {
+		return SigningState{}, false
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return e.Signing, true
 }
 
 // AuthByName returns how a registered plugin authenticated.
