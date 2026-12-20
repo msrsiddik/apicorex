@@ -127,6 +127,35 @@ pipeline {
             }
         }
 
+        stage('Security scan') {
+            // Two questions every build answers before anything ships:
+            //
+            // Does code this build actually calls have a known vulnerability?
+            // govulncheck answers per call path, not per go.mod line, so it
+            // fails only on what is reachable. It runs in the same golang image
+            // the Dockerfile builds with (read from it, so the two cannot
+            // drift): the standard library it judges is the one the binary
+            // ships, not whatever Go this agent happens to have. The source is
+            // mounted read-only, so the scan cannot rewrite go.mod or go.sum.
+            //
+            // Is there a secret anywhere in the history? gitleaks reads every
+            // commit, not just this one, so a key committed and then deleted is
+            // still found. Findings checked by hand and found harmless (test
+            // fixtures) are listed by fingerprint in .gitleaksignore, so the
+            // same text anywhere else is still reported.
+            steps {
+                sh '''
+                    set -eu
+                    img=$(grep -m1 -oE 'golang:[0-9.]+-[a-z]+' Dockerfile)
+                    docker run --rm -e GOWORK=off \
+                        -v "$PWD:/src:ro" -v apicorex-ci-gomod:/go/pkg/mod -w /src \
+                        "$img" go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
+                    docker run --rm -v "$PWD:/repo:ro" zricethezav/gitleaks:v8.30.1 \
+                        git --no-banner --redact /repo
+                '''
+            }
+        }
+
         stage('Test') {
             options {
                 // go test's own -timeout is five minutes less than this, so

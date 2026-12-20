@@ -13,7 +13,7 @@ COPY cmd/apicorex/admin/ ./
 RUN npm run build
 
 # ── Build stage ────────────────────────────────────────────────────────────
-FROM golang:1.25-alpine AS build
+FROM golang:1.27-alpine AS build
 WORKDIR /src
 
 # Cache dependencies first (layer reused unless go.mod/go.sum change).
