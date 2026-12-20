@@ -147,6 +147,7 @@ func newSnapshots(st *store.Store) *snapshots.Manager {
 func runStoreCommand(args []string) int {
 	usage := func() int {
 		fmt.Fprintln(os.Stderr, "usage: apicorex store backup <path>")
+		fmt.Fprintln(os.Stderr, "       apicorex store rename-plugin <from> <to>   (Core and the plugin stopped)")
 		return 2
 	}
 	if len(args) == 0 {
@@ -166,6 +167,34 @@ func runStoreCommand(args []string) int {
 		}
 		_ = st.Audit(ctx, "cli", "store.backup", "", args[1])
 		fmt.Println("backup written to", args[1])
+		return 0
+	case "rename-plugin":
+		if len(args) != 3 {
+			return usage()
+		}
+		ctx := context.Background()
+		st := openStore(ctx)
+		defer st.Close()
+		// A copy first: this rewrites sealed values, and the way back from a
+		// mistake is the file as it was.
+		backup := fmt.Sprintf("%s.before-rename-%s-%d", envOr("STORE_PATH", filepath.Join("data", "core.db")), args[1], time.Now().Unix())
+		if err := st.Backup(ctx, backup); err != nil {
+			fmt.Fprintln(os.Stderr, "backup before rename:", err)
+			return 1
+		}
+		rep, err := st.RenamePlugin(ctx, args[1], args[2], "cli")
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		fmt.Printf("renamed %s -> %s (backup %s)\n", rep.From, rep.To, backup)
+		for t, n := range rep.Moved {
+			fmt.Printf("  %s: %d rows\n", t, n)
+		}
+		fmt.Printf("  secrets resealed: %d\n", rep.Resealed)
+		for _, r := range rep.References {
+			fmt.Printf("  reference rewritten: %s\n", r)
+		}
 		return 0
 	default:
 		return usage()
