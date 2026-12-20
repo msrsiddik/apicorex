@@ -109,6 +109,11 @@ func AuthWithLogin(introspector *auth.Introspector, loginURL string) gin.Handler
 			id, err = introspector.ResolvePlatform(c.Request.Context(), tokenStr)
 		case strings.HasPrefix(tokenStr, "zdt_"):
 			id, err = introspector.Resolve(c.Request.Context(), auth.HashToken(tokenStr), c.GetHeader(HeaderActingUser))
+		case strings.HasPrefix(tokenStr, "zpa_"):
+			// A personal platform admin's console session: a database row like
+			// a device token, so resolved the same way, by hash. Never with an
+			// acting user — nobody PIN-switches into a console.
+			id, err = introspector.Resolve(c.Request.Context(), auth.HashToken(tokenStr), "")
 		default:
 			rejectUnauthenticated(c, loginURL, "invalid token")
 			return
@@ -176,6 +181,8 @@ func OptionalAuth(introspector *auth.Introspector) gin.HandlerFunc {
 			id, err = introspector.ResolvePlatform(c.Request.Context(), tokenStr)
 		case strings.HasPrefix(tokenStr, "zdt_"):
 			id, err = introspector.Resolve(c.Request.Context(), auth.HashToken(tokenStr), c.GetHeader(HeaderActingUser))
+		case strings.HasPrefix(tokenStr, "zpa_"):
+			id, err = introspector.Resolve(c.Request.Context(), auth.HashToken(tokenStr), "")
 		default:
 			c.Next()
 			return
