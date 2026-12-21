@@ -15,6 +15,7 @@ import (
 	"strings"
 
 	"github.com/gin-gonic/gin"
+	"github.com/msrsiddik/apicorex/internal/appversion"
 	"github.com/msrsiddik/apicorex/internal/auth"
 	"github.com/msrsiddik/apicorex/internal/clientaddr"
 	"github.com/msrsiddik/apicorex/internal/controlplane"
@@ -53,6 +54,7 @@ func NewHTTP(
 	cspReports *secheaders.Reports,
 	addrs *clientaddr.Resolver,
 	flood *floodguard.Guard,
+	versions *appversion.Gate,
 ) *HTTPServer {
 	gin.SetMode(gin.ReleaseMode)
 	engine := gin.New()
@@ -224,6 +226,12 @@ func NewHTTP(
 	// plugins heartbeat from one address, and the dashboard login has its own
 	// limit.
 	engine.Use(flood.Middleware(middleware.HasCredential, coreOwnPath))
+	// An app older than the oldest version still served is told to update
+	// before auth runs: its sign-in may be the very thing that broke, and a
+	// 401 would send it round a loop instead. See internal/appversion.
+	if versions != nil {
+		engine.Use(versions.Middleware(appVersionExempt))
+	}
 	engine.Use(func(c *gin.Context) {
 		p := c.Request.URL.Path
 		if coreOwnPath(p) {
@@ -297,4 +305,10 @@ func (s *HTTPServer) Shutdown(ctx context.Context) error {
 func coreOwnPath(p string) bool {
 	return p == "/health" || p == "/plugins" || p == "/plugin" || p == "/metrics" ||
 		strings.HasPrefix(p, "/docs") || strings.HasPrefix(p, "/_core") || strings.HasPrefix(p, "/dashboard")
+}
+
+// appVersionExempt is a path an app too old to serve may still reach: Core's
+// own, and Identity's /app/versions/:app, which tells it what to update to.
+func appVersionExempt(p string) bool {
+	return coreOwnPath(p) || strings.HasPrefix(p, "/app/versions/")
 }

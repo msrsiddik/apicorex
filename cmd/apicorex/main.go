@@ -12,6 +12,7 @@ import (
 
 	"github.com/joho/godotenv"
 	"github.com/msrsiddik/apicorex/internal/adminapi"
+	"github.com/msrsiddik/apicorex/internal/appversion"
 	"github.com/msrsiddik/apicorex/internal/auth"
 	"github.com/msrsiddik/apicorex/internal/config"
 	"github.com/msrsiddik/apicorex/internal/controlplane"
@@ -108,7 +109,10 @@ func main() {
 	flood := floodGuard(ctx0, st)
 	admin.SetFloodGuard(flood, addrs)
 	cpHandlers.MountAdmin(admin.Mount)
-	httpSrv := server.NewHTTP(reg, disp, injector, introspector, domainResolver, cpHandlers, serveDashboard, httpAddr, corsPolicy, secHeaders, cspReports, addrs, flood)
+	// Minimum app versions, set in Identity's console: read every half
+	// minute, enforced before auth (see internal/appversion).
+	appVersions := appversion.New()
+	httpSrv := server.NewHTTP(reg, disp, injector, introspector, domainResolver, cpHandlers, serveDashboard, httpAddr, corsPolicy, secHeaders, cspReports, addrs, flood, appVersions)
 
 	// The gate a reverse proxy asks before issuing a certificate for a hostname
 	// nobody configured — see server/ondemand.go. Empty (the default) means the
@@ -124,6 +128,10 @@ func main() {
 	g, gCtx := errgroup.WithContext(ctx)
 
 	g.Go(func() error { return httpSrv.Start(gCtx) })
+	g.Go(func() error {
+		appVersions.Run(gCtx, introspector.AppVersions, 30*time.Second)
+		return nil
+	})
 	g.Go(func() error { return server.RunOnDemandTLS(gCtx, onDemandSrv) })
 	g.Go(func() error {
 		healthMon.Run(gCtx)

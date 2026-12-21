@@ -338,6 +338,24 @@ returns with it. Applying must be safe to repeat — the whole list comes back o
 every change. Staff sessions, which are Identity's, are ended by Identity
 itself. plugin-go: `SwitchesConfig.OnSignOuts`, `SignOuts`, `OlderVersion`.
 
+### Minimum app versions
+
+The console also sets, per app, the oldest version still served and the one
+to recommend. Core enforces them, so a plugin does nothing: a request whose
+`X-App-Id` names such an app and whose `X-App-Version` is older than the
+minimum (or missing, or not a version) is answered by Core, before auth, with
+
+```json
+426 { "code": "update_required", "app": "edukorno-android", "minimum": "1.4.0",
+      "latest": "1.6.0", "update_url": "https://…", "message_bn": "…", "message_en": "…" }
+```
+
+A request without `X-App-Id` (a browser) is never refused for its version. An
+app below the recommended version is served, with `X-App-Update: recommended`
+on the response. Core reads the versions from Identity every 30 seconds and
+keeps the last ones while Identity cannot be reached. An app reads its own,
+public, at start: `GET /app/versions/<app>` — reachable even when too old.
+
 ---
 
 ## Tenant context — injected headers
