@@ -268,8 +268,56 @@ Report on every heartbeat what you loaded:
 `settings_from_env` lists the keys your environment overrides, so the
 dashboard can show that a value saved there is not in effect. The heartbeat
 reply carries `settings_version`; when it differs from yours, settings have
-changed and apply at your next start — the dashboard offers a restart. There
-is no reload for settings.
+changed. Fetch them again; a key you declared `"live": true` — one you read
+where you use it — applies at once. Report the new version only if every key
+that changed is live; otherwise keep reporting the old one, and the dashboard
+offers a restart for the rest.
+
+Bounds and risk are declared too, and Core enforces them on every save:
+
+```json
+{ "key": "OTP_MAX_TRIES", "type": "int", "default": "5", "min": "3", "max": "10",
+  "unit": "tries", "risk": "security", "safer": "lower", "live": true }
+```
+
+`min`/`max` bound an `int` or `duration` (inclusive, written like the value);
+`allowed` lists what a `string` may hold (each item of a comma-separated value
+is checked); `unit` is shown beside the number. Clamp an environment value to
+the same bounds yourself — Core never sees it. `"risk": "security"` marks a
+setting whose change can weaken security: a change the unsafe way (`safer`
+names the safe direction — for a `bool`, `true` is higher; without `safer`,
+any change) waits on the dashboard for a second admin's approval. Every
+change carries a reason; a change may be temporary, in which case Core puts
+the earlier value back when it ends — you see that as one more version.
+
+## Kill switches (optional)
+
+A platform admin can stop things at once from Identity's console — new
+sign-ups, OTP sending, payments, live join, a product's writes — or show a
+maintenance banner. Identity keeps them; a plugin that acts on one follows
+them by long-polling Identity with its own key:
+
+```
+GET {IDENTITY_URL}/internal/switches?after=<version>&wait=25&enforces=payments,live_join
+X-Plugin-Key: <this plugin's key, listed in Identity's PLUGIN_KEYS>
+```
+
+```json
+{ "version": 42,
+  "switches": { "payments": { "paused": true, "until": "2026-12-21T18:00:00Z" },
+                "maintenance_banner": { "paused": true, "message_bn": "…", "message_en": "…" } } }
+```
+
+With `after` equal to the current version Identity holds the request until a
+switch changes or `wait` seconds pass, so a change arrives within about a
+second; ask again with the version you got. Start with `after=-1`. `paused`
+means stopped (for the banner: shown); a pause with `until` ends by itself
+then — treat it as resumed once that time has passed. `enforces` names the
+switches you act on: the console shows a switch nobody enforces as doing
+nothing. If Identity cannot be reached, keep the last state you had and retry
+with backoff — and before the first answer, pause nothing. A paused route
+answers `503 {"code":"paused","switch":"<key>"}`. plugin-go does all of this:
+`FollowSwitches`, `SwitchPaused`, `PauseGate`.
 
 ---
 

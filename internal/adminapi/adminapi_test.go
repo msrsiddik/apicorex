@@ -14,7 +14,9 @@ import (
 	"testing"
 
 	"github.com/gin-gonic/gin"
+	"github.com/msrsiddik/apicorex/internal/auth"
 	"github.com/msrsiddik/apicorex/internal/manifest"
+	"github.com/msrsiddik/apicorex/internal/middleware"
 	"github.com/msrsiddik/apicorex/internal/registry"
 	"github.com/msrsiddik/apicorex/internal/snapshots"
 	"github.com/msrsiddik/apicorex/internal/store"
@@ -71,9 +73,10 @@ func (f fakeRegistry) DBStateByName(name string) (string, int64, bool) {
 }
 
 type harness struct {
-	engine *gin.Engine
-	store  *store.Store
-	prober *fakeProber
+	engine   *gin.Engine
+	store    *store.Store
+	prober   *fakeProber
+	handlers *Handlers
 }
 
 func newHarness(t *testing.T, writable, withKey bool, registered ...string) *harness {
@@ -95,11 +98,23 @@ func newHarness(t *testing.T, writable, withKey bool, registered ...string) *har
 	for _, n := range registered {
 		reg.state[n] = []any{"core", int64(1)}
 	}
-	New(st, reg, writable, p).Mount(e.Group("/_core/admin"))
-	return &harness{engine: e, store: st, prober: p}
+	// X-Test-User stands in for a personal console sign-in.
+	e.Use(func(c *gin.Context) {
+		if u := c.GetHeader("X-Test-User"); u != "" {
+			middleware.SetIdentity(c, &auth.Identity{UserID: u, FullName: "Admin " + u})
+		}
+	})
+	h := New(st, reg, writable, p)
+	h.Mount(e.Group("/_core/admin"))
+	return &harness{engine: e, store: st, prober: p, handlers: h}
 }
 
 func (h *harness) do(t *testing.T, method, path string, body any) (int, map[string]any, string) {
+	t.Helper()
+	return h.doAs(t, "", method, path, body)
+}
+
+func (h *harness) doAs(t *testing.T, user, method, path string, body any) (int, map[string]any, string) {
 	t.Helper()
 	var buf bytes.Buffer
 	if body != nil {
@@ -107,6 +122,9 @@ func (h *harness) do(t *testing.T, method, path string, body any) (int, map[stri
 	}
 	req := httptest.NewRequest(method, path, &buf)
 	req.Header.Set("Content-Type", "application/json")
+	if user != "" {
+		req.Header.Set("X-Test-User", user)
+	}
 	w := httptest.NewRecorder()
 	h.engine.ServeHTTP(w, req)
 	var out map[string]any
@@ -296,13 +314,15 @@ var testDecl = map[string][]manifest.Setting{
 		{Key: "PUBLIC_BASE_URL", Type: manifest.SettingURL},
 		{Key: "PAYMENT_CRED_KEY", Type: manifest.SettingString, Secret: true, SetOnce: true},
 		{Key: "PUSH_VAPID_PRIVATE", Type: manifest.SettingString, Secret: true},
+		{Key: "LOCKOUT_ATTEMPTS", Type: manifest.SettingInt, Default: "5", Min: "3", Max: "100",
+			Risk: manifest.RiskSecurity, Safer: manifest.SaferLower},
 	},
 }
 
 func TestSettingsSaveValidatesAgainstTheDeclaration(t *testing.T) {
 	h := newHarness(t, true, false, "schoolyze")
 	put := func(values map[string]any) (int, map[string]any) {
-		code, out, _ := h.do(t, http.MethodPut, "/_core/admin/settings/schoolyze", map[string]any{"values": values})
+		code, out, _ := h.do(t, http.MethodPut, "/_core/admin/settings/schoolyze", map[string]any{"note": "test", "values": values})
 		return code, out
 	}
 	if code, out := put(map[string]any{"PDF_MAX_CONCURRENT": "lots"}); code != http.StatusBadRequest {
@@ -332,7 +352,7 @@ func TestSettingsSaveValidatesAgainstTheDeclaration(t *testing.T) {
 func TestSettingsNeedARegisteredPlugin(t *testing.T) {
 	// Without the manifest there is nothing to validate against.
 	h := newHarness(t, true, false)
-	code, _, _ := h.do(t, http.MethodPut, "/_core/admin/settings/schoolyze", map[string]any{"values": map[string]any{"X": "1"}})
+	code, _, _ := h.do(t, http.MethodPut, "/_core/admin/settings/schoolyze", map[string]any{"note": "test", "values": map[string]any{"X": "1"}})
 	if code != http.StatusConflict {
 		t.Fatalf("%d", code)
 	}
@@ -340,7 +360,7 @@ func TestSettingsNeedARegisteredPlugin(t *testing.T) {
 
 func TestSettingsListShowsSourceOfEachValue(t *testing.T) {
 	h := newHarness(t, true, false, "schoolyze")
-	h.do(t, http.MethodPut, "/_core/admin/settings/schoolyze", map[string]any{"values": map[string]any{"PDF_MAX_CONCURRENT": "5"}})
+	h.do(t, http.MethodPut, "/_core/admin/settings/schoolyze", map[string]any{"note": "test", "values": map[string]any{"PDF_MAX_CONCURRENT": "5"}})
 	code, _, body := h.do(t, http.MethodGet, "/_core/admin/settings", nil)
 	if code != http.StatusOK {
 		t.Fatal(code)
@@ -368,7 +388,7 @@ func TestSettingsListShowsSourceOfEachValue(t *testing.T) {
 
 func TestSettingsWritesNeedLogin(t *testing.T) {
 	h := newHarness(t, false, false, "schoolyze")
-	if code, _, _ := h.do(t, http.MethodPut, "/_core/admin/settings/schoolyze", map[string]any{"values": map[string]any{}}); code != http.StatusForbidden {
+	if code, _, _ := h.do(t, http.MethodPut, "/_core/admin/settings/schoolyze", map[string]any{"note": "test", "values": map[string]any{}}); code != http.StatusForbidden {
 		t.Fatalf("%d", code)
 	}
 }
@@ -436,7 +456,7 @@ func TestSecretSettingsThroughTheAPI(t *testing.T) {
 	put := func(body map[string]any) (int, map[string]any, string) {
 		return h.do(t, http.MethodPut, "/_core/admin/settings/schoolyze", body)
 	}
-	if code, out, _ := put(map[string]any{"values": map[string]any{"PAYMENT_CRED_KEY": "first-key"}}); code != http.StatusOK {
+	if code, out, _ := put(map[string]any{"note": "test", "values": map[string]any{"PAYMENT_CRED_KEY": "first-key"}}); code != http.StatusOK {
 		t.Fatalf("first set of a set-once secret needs no confirmation: %d %v", code, out)
 	}
 
@@ -447,19 +467,19 @@ func TestSecretSettingsThroughTheAPI(t *testing.T) {
 	}
 
 	// Replacing it needs its name confirmed.
-	code, out, _ := put(map[string]any{"values": map[string]any{"PAYMENT_CRED_KEY": "second-key"}})
+	code, out, _ := put(map[string]any{"note": "test", "values": map[string]any{"PAYMENT_CRED_KEY": "second-key"}})
 	if code != http.StatusConflict || out["set_once"] != "PAYMENT_CRED_KEY" {
 		t.Fatalf("replaced a set-once secret unconfirmed: %d %v", code, out)
 	}
-	if code, out, _ := put(map[string]any{"values": map[string]any{"PAYMENT_CRED_KEY": nil}}); code != http.StatusConflict {
+	if code, out, _ := put(map[string]any{"note": "test", "values": map[string]any{"PAYMENT_CRED_KEY": nil}}); code != http.StatusConflict {
 		t.Fatalf("cleared a set-once secret unconfirmed: %d %v", code, out)
 	}
-	if code, out, _ := put(map[string]any{"values": map[string]any{"PAYMENT_CRED_KEY": "second-key"}, "confirm": []string{"PAYMENT_CRED_KEY"}}); code != http.StatusOK {
+	if code, out, _ := put(map[string]any{"note": "test", "values": map[string]any{"PAYMENT_CRED_KEY": "second-key"}, "confirm": []string{"PAYMENT_CRED_KEY"}}); code != http.StatusOK {
 		t.Fatalf("confirmed replace: %d %v", code, out)
 	}
 	// An ordinary secret replaces without ceremony.
-	put(map[string]any{"values": map[string]any{"PUSH_VAPID_PRIVATE": "p1"}})
-	if code, out, _ := put(map[string]any{"values": map[string]any{"PUSH_VAPID_PRIVATE": "p2"}}); code != http.StatusOK {
+	put(map[string]any{"note": "test", "values": map[string]any{"PUSH_VAPID_PRIVATE": "p1"}})
+	if code, out, _ := put(map[string]any{"note": "test", "values": map[string]any{"PUSH_VAPID_PRIVATE": "p2"}}); code != http.StatusOK {
 		t.Fatalf("ordinary secret: %d %v", code, out)
 	}
 
@@ -476,7 +496,7 @@ func TestSecretSettingsThroughTheAPI(t *testing.T) {
 			first = c["version"].(float64) // oldest last; keep overwriting
 		}
 	}
-	if code, out, _ := h.do(t, http.MethodPost, "/_core/admin/settings/schoolyze/restore", map[string]any{"version": first}); code != http.StatusOK {
+	if code, out, _ := h.do(t, http.MethodPost, "/_core/admin/settings/schoolyze/restore", map[string]any{"version": first, "note": "test"}); code != http.StatusOK {
 		t.Fatalf("restore: %d %v", code, out)
 	}
 	got, _, _ := h.store.SettingsForPlugin(context.Background(), "schoolyze", true)
@@ -493,11 +513,11 @@ func TestSettingsOfAPluginThatIsDown(t *testing.T) {
 	if err := h.store.SaveDeclarations(context.Background(), "schoolyze", decl); err != nil {
 		t.Fatal(err)
 	}
-	code, out, _ := h.do(t, http.MethodPut, "/_core/admin/settings/schoolyze", map[string]any{"values": map[string]any{"PDF_MAX_CONCURRENT": "4", "PAYMENT_CRED_KEY": "k"}})
+	code, out, _ := h.do(t, http.MethodPut, "/_core/admin/settings/schoolyze", map[string]any{"note": "test", "values": map[string]any{"PDF_MAX_CONCURRENT": "4", "PAYMENT_CRED_KEY": "k"}})
 	if code != http.StatusOK {
 		t.Fatalf("save for a down plugin: %d %v", code, out)
 	}
-	if code, out, _ := h.do(t, http.MethodPut, "/_core/admin/settings/schoolyze", map[string]any{"values": map[string]any{"PDF_MAX_CONCURRENT": "many"}}); code != http.StatusBadRequest {
+	if code, out, _ := h.do(t, http.MethodPut, "/_core/admin/settings/schoolyze", map[string]any{"note": "test", "values": map[string]any{"PDF_MAX_CONCURRENT": "many"}}); code != http.StatusBadRequest {
 		t.Fatalf("still validated against the recorded declaration: %d %v", code, out)
 	}
 	_, _, body := h.do(t, http.MethodGet, "/_core/admin/settings", nil)

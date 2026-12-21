@@ -35,6 +35,7 @@ func stepUpRig(t *testing.T) (*gin.Engine, *atomic.Int64, func(method, path stri
 	}
 	r.GET("/x", h)
 	r.POST("/auth/step-up/verify", h)
+	r.POST("/auth/platform/step-up/verify", h)
 	do := func(method, path string, hdr map[string]string) http.Header {
 		req := httptest.NewRequest(method, path, nil)
 		req.Header.Set("Authorization", "Bearer zdt_good")
@@ -71,5 +72,17 @@ func TestStepUp_VerifyForgetsTheCachedProof(t *testing.T) {
 	do("POST", "/auth/step-up/verify", nil)
 	if got := do("GET", "/x", nil).Get(HeaderStepUpAt); got != "2000" {
 		t.Errorf("after step-up the header = %q, want the new time 2000", got)
+	}
+}
+
+// A platform admin's step-up drops the cache the same way.
+func TestStepUp_PlatformVerifyForgetsTheCachedProof(t *testing.T) {
+	_, at, do := stepUpRig(t)
+	at.Store(1000)
+	do("GET", "/x", nil)
+	at.Store(3000)
+	do("POST", "/auth/platform/step-up/verify", nil)
+	if got := do("GET", "/x", nil).Get(HeaderStepUpAt); got != "3000" {
+		t.Errorf("after a platform step-up the header = %q, want 3000", got)
 	}
 }

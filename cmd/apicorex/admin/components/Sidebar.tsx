@@ -1,7 +1,7 @@
 "use client";
 
 import { cn } from "@/lib/utils";
-import { clearSession } from "@/lib/api";
+import { clearSession, type SessionInfo } from "@/lib/api";
 import {
   LayoutDashboard,
   Plug,
@@ -42,10 +42,12 @@ export default function Sidebar({
   onLogout,
   collapsed,
   onToggleCollapse,
+  session,
 }: {
   active: SectionId;
   onNavigate: (id: SectionId) => void;
   onLogout: () => void;
+  session?: SessionInfo | null;
   collapsed: boolean;
   onToggleCollapse: () => void;
 }) {
@@ -111,9 +113,21 @@ export default function Sidebar({
       </nav>
 
       <div className="border-t border-border p-2">
+        {!collapsed && session && (
+          <div className="px-2.5 pb-2 pt-1 text-xs text-muted-foreground">
+            {session.via === "console" ? (
+              <>
+                <div className="truncate text-foreground">{session.full_name || session.user_id}</div>
+                <div>{session.can_write ? "Console account" : "Console account · read only"}</div>
+              </>
+            ) : (
+              <div>Signed in with the dashboard key</div>
+            )}
+          </div>
+        )}
         <button
-          onClick={() => {
-            clearSession();
+          onClick={async () => {
+            await clearSession();
             onLogout();
           }}
           title={collapsed ? "Log out" : undefined}

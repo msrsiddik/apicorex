@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -23,6 +24,7 @@ import (
 	"github.com/msrsiddik/apicorex/internal/floodguard"
 	"github.com/msrsiddik/apicorex/internal/headersig"
 	"github.com/msrsiddik/apicorex/internal/manifest"
+	"github.com/msrsiddik/apicorex/internal/middleware"
 	"github.com/msrsiddik/apicorex/internal/openapi"
 	"github.com/msrsiddik/apicorex/internal/protection"
 	"github.com/msrsiddik/apicorex/internal/registry"
@@ -52,6 +54,13 @@ type Handlers struct {
 	// flood limits wrong dashboard secrets per address. nil leaves the
 	// login unlimited, which only tests do.
 	flood *floodguard.Guard
+	// platform checks a personal platform admin's console session, so one
+	// can use the dashboard without the shared key. nil accepts only the key.
+	platform PlatformAuth
+	// The last break-glass answer for key sessions (see keyOpen).
+	bgMu    sync.Mutex
+	bgOpen  bool
+	bgUntil time.Time
 }
 
 // SetFloodGuard limits wrong dashboard secrets per address.
@@ -159,7 +168,7 @@ func (h *Handlers) Mount(engine *gin.Engine) {
 	// starts). /login-required lets the frontend know whether to show a login
 	// form at all (dev instances with no APICOREX_SECRET set skip it).
 	g.GET("/admin/login-required", func(c *gin.Context) {
-		c.JSON(http.StatusOK, gin.H{"required": h.apicorexSecret != ""})
+		c.JSON(http.StatusOK, gin.H{"required": h.apicorexSecret != "", "console": h.platform != nil})
 	})
 	g.POST("/admin/login", h.login)
 	g.POST("/admin/logout", h.logout)
@@ -168,7 +177,7 @@ func (h *Handlers) Mount(engine *gin.Engine) {
 	// from /admin/login. Login disabled (apicorexSecret == "") means these are
 	// open, matching the rest of Core's dev-mode posture.
 	admin := g.Group("/admin", h.requireSession)
-	admin.GET("/session", func(c *gin.Context) { c.JSON(http.StatusOK, gin.H{"ok": true}) })
+	admin.GET("/session", h.sessionInfo)
 	admin.POST("/plugins/:id/reset-breaker", h.resetBreaker)
 	admin.POST("/plugins/:id/deregister", h.adminDeregister)
 	for _, fn := range h.adminMounts {
@@ -279,7 +288,30 @@ func (h *Handlers) login(c *gin.Context) {
 	if h.flood != nil {
 		h.flood.LoginSucceeded(addr)
 	}
-	log.Printf("[controlplane] dashboard: login")
+	// The key is right. Whether it may still be used is Identity's call
+	// (break-glass), and Identity tells the owners it was used either way.
+	if h.platform != nil {
+		ans, err := h.platform.BreakGlass(c.Request.Context(), true, addr.IP, c.Request.UserAgent())
+		switch {
+		case err != nil:
+			log.Printf("[ALERT] dashboard: key login from %s while Identity cannot be asked: let in, owners not told", addr.IP)
+			// An earlier "closed" must not end this session at once.
+			h.bgMu.Lock()
+			h.bgUntil = time.Time{}
+			h.bgMu.Unlock()
+		case !ans.Open:
+			h.rememberBreakGlass(false)
+			log.Printf("[controlplane] dashboard: key login from %s refused — break-glass closed (%s)", addr.IP, ans.Reason)
+			c.JSON(http.StatusForbidden, gin.H{
+				"error": "the dashboard key is switched off: sign in with your console account",
+				"code":  "break_glass_closed",
+			})
+			return
+		default:
+			h.rememberBreakGlass(true)
+		}
+	}
+	log.Printf("[controlplane] dashboard: login with the key from %s", addr.IP)
 	token := h.sessionSigner.issue("dashboard")
 	h.setSessionCookie(c, token)
 	c.JSON(http.StatusOK, gin.H{"token": token})
@@ -306,44 +338,81 @@ func (h *Handlers) setSessionCookie(c *gin.Context, token string) {
 }
 
 // RequireDashboardSession gates browser-navigated dashboard-only pages (like
-// /docs) on the session cookie set at login. Unlike requireSession (used by
-// /admin/* API calls), it reads the cookie rather than an Authorization
-// header, since these are pages the browser navigates to or fetches
-// same-origin rather than an API client attaching its own headers.
+// /docs) on the session cookie set at login, or on a console admin's cookie
+// with platform.gateway:read. Unlike requireSession (used by /admin/* API
+// calls), it reads cookies rather than an Authorization header, since these
+// are pages the browser navigates to or fetches same-origin rather than an
+// API client attaching its own headers.
 func (h *Handlers) RequireDashboardSession(c *gin.Context) {
 	if h.apicorexSecret == "" {
 		c.Next()
 		return
 	}
-	token, err := c.Cookie(sessionCookieName)
-	if err != nil || token == "" {
-		c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "login required — visit /dashboard to sign in"})
+	if token, err := c.Cookie(sessionCookieName); err == nil && token != "" {
+		if _, err := h.sessionSigner.verify(token); err == nil {
+			if !h.keyOpen(c) {
+				keyClosed(c)
+				return
+			}
+			c.Next()
+			return
+		}
+	}
+	if t, err := c.Cookie(middleware.ConsoleCookie); err == nil && strings.HasPrefix(t, "zpa_") {
+		if id := h.consoleAdmin(c, t, true, PermGatewayRead); id != nil {
+			middleware.SetIdentity(c, id)
+			c.Next()
+		}
 		return
 	}
-	if _, err := h.sessionSigner.verify(token); err != nil {
-		c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "invalid or expired session"})
-		return
-	}
-	c.Next()
+	c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "login required — visit /dashboard to sign in"})
 }
 
-// requireSession checks the Bearer session token from /admin/login.
+// requireSession lets a request through on either credential the dashboard
+// knows: a Bearer session token from /admin/login (the shared key), or a
+// personal platform admin's console session — a zpa_ Bearer or the console's
+// cookie — whose role allows this route (see gatewayPermission).
 func (h *Handlers) requireSession(c *gin.Context) {
 	if h.apicorexSecret == "" {
 		c.Next()
 		return
 	}
+	// A bearer wins over the cookie: a page signed in with the key must not
+	// turn into whoever's console cookie the browser also happens to hold.
 	authz := c.GetHeader("Authorization")
 	token := strings.TrimPrefix(authz, "Bearer ")
 	if token == "" || token == authz {
+		if t, err := c.Cookie(middleware.ConsoleCookie); err == nil && strings.HasPrefix(t, "zpa_") {
+			h.passConsoleAdmin(c, t, true)
+			return
+		}
 		c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "missing session token"})
+		return
+	}
+	if strings.HasPrefix(token, "zpa_") {
+		h.passConsoleAdmin(c, token, false)
 		return
 	}
 	if _, err := h.sessionSigner.verify(token); err != nil {
 		c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "invalid or expired session"})
 		return
 	}
+	// A key session lasts 12 hours; the break-glass can close in that time
+	// (a second owner finishes setting up), and the session ends with it.
+	if !h.keyOpen(c) {
+		keyClosed(c)
+		return
+	}
 	c.Next()
+}
+
+// passConsoleAdmin lets a console admin through when their role allows the
+// route; otherwise consoleAdmin has already answered.
+func (h *Handlers) passConsoleAdmin(c *gin.Context, token string, cookie bool) {
+	if id := h.consoleAdmin(c, token, cookie, gatewayPermission(c)); id != nil {
+		middleware.SetIdentity(c, id)
+		c.Next()
+	}
 }
 
 // resetBreaker manually closes a plugin's circuit breaker (operator action).
@@ -354,7 +423,7 @@ func (h *Handlers) resetBreaker(c *gin.Context) {
 		return
 	}
 	h.disp.ResetCircuitBreaker(pluginID)
-	log.Printf("[controlplane] dashboard: circuit breaker reset for %s", pluginID)
+	log.Printf("[controlplane] dashboard: circuit breaker reset for %s by %s", pluginID, actor(c))
 	c.JSON(http.StatusOK, gin.H{"success": true})
 }
 
@@ -373,7 +442,7 @@ func (h *Handlers) adminDeregister(c *gin.Context) {
 	h.disp.RemoveRoutes(pluginID)
 	h.injector.RemoveRoutes(name)
 	protection.PluginsRegistered.Set(float64(len(h.reg.List())))
-	log.Printf("[controlplane] dashboard: force-deregistered %s (%s)", name, pluginID)
+	log.Printf("[controlplane] dashboard: force-deregistered %s (%s) by %s", name, pluginID, actor(c))
 	c.JSON(http.StatusOK, gin.H{"success": true})
 }
 

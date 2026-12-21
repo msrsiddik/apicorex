@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -39,6 +40,8 @@ type pluginSettingsView struct {
 	// built before that cannot apply what is saved here however often it
 	// restarts.
 	LoadsSettings bool `json:"loads_settings"`
+	// Reverts are temporary changes still to end.
+	Reverts []store.SettingRevert `json:"reverts"`
 }
 
 // declarations returns what plugin declares: from the running plugin when
@@ -96,12 +99,17 @@ func (h *Handlers) listSettings(c *gin.Context) {
 			fail(c, err)
 			return
 		}
+		reverts, err := h.store.PendingReverts(ctx, name)
+		if err != nil {
+			fail(c, err)
+			return
+		}
 		env := map[string]bool{}
 		for _, k := range fromEnv {
 			env[k] = true
 		}
 		v := pluginSettingsView{Plugin: name, Registered: ok, Settings: []settingView{}, Undeclared: []store.PluginSetting{},
-			Version: version, RunningVersion: running, LoadsSettings: st.Loaded}
+			Version: version, RunningVersion: running, LoadsSettings: st.Loaded, Reverts: reverts}
 		declared := map[string]bool{}
 		for _, d := range decl {
 			declared[d.Key] = true
@@ -135,9 +143,21 @@ func (h *Handlers) saveSettings(c *gin.Context) {
 		Note   string             `json:"note"`
 		// Confirm names each set-once key this save replaces or clears.
 		Confirm []string `json:"confirm"`
+		// Temporary, a duration ("2h"), makes the change end by itself: each
+		// key goes back to what it was, unless changed again meanwhile.
+		Temporary string `json:"temporary"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid body"})
+		return
+	}
+	req.Note = strings.TrimSpace(req.Note)
+	if req.Note == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "say why you are making this change; it is kept with the history", "field": "note"})
+		return
+	}
+	temporary, ok := parseTemporary(c, req.Temporary)
+	if !ok {
 		return
 	}
 	decl, _, known, err := h.declarations(c, plugin)
@@ -164,6 +184,7 @@ func (h *Handlers) saveSettings(c *gin.Context) {
 	}
 	changes := map[string]*string{}
 	secret := map[string]bool{}
+	var lowers []string
 	for k, v := range req.Values {
 		if v != nil && *v == "" {
 			v = nil
@@ -192,13 +213,60 @@ func (h *Handlers) saveSettings(c *gin.Context) {
 		}
 		changes[k] = v
 		secret[k] = declared && d.Secret
+		if declared && lowersSecurity(d, current, k, v) {
+			lowers = append(lowers, k)
+		}
 	}
-	version, err := h.store.SaveSettingsWithSecrets(c.Request.Context(), plugin, changes, secret, req.Note, actor(c))
+	if len(lowers) > 0 {
+		h.requestApproval(c, plugin, lowers, func(user string) (int64, error) {
+			return h.store.RequestSettings(c.Request.Context(), plugin, changes, secret, lowers, req.Note, actor(c), user, temporary)
+		})
+		return
+	}
+	version, err := h.store.SaveSettingsFor(c.Request.Context(), plugin, changes, secret, req.Note, actor(c), temporary)
 	if err != nil {
 		fail(c, err)
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"version": version})
+}
+
+// lowersSecurity says whether setting key to v (nil: clearing it) weakens
+// security by d's declaration. A cleared key is judged by its default — what
+// the plugin falls back to when its environment does not set it.
+func lowersSecurity(d manifest.Setting, current map[string]store.PluginSetting, key string, v *string) bool {
+	if d.Risk != manifest.RiskSecurity {
+		return false
+	}
+	old, next := "", ""
+	if ps, ok := current[key]; ok {
+		old = ps.Value
+		if ps.Secret {
+			// A secret's value is not at hand to compare: any change to a
+			// risky secret waits.
+			return true
+		}
+	}
+	if v != nil {
+		next = *v
+	}
+	return d.LowersSecurity(d.Effective(old), d.Effective(next))
+}
+
+// parseTemporary reads how long a temporary change lasts: "" is for good.
+func parseTemporary(c *gin.Context, raw string) (time.Duration, bool) {
+	if strings.TrimSpace(raw) == "" {
+		return 0, true
+	}
+	d, err := time.ParseDuration(strings.TrimSpace(raw))
+	if err != nil || d < time.Minute || d > store.MaxTemporary {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"error": fmt.Sprintf("temporary must be a duration from 1m to %s, like 30m or 2h", store.MaxTemporary),
+			"field": "temporary",
+		})
+		return 0, false
+	}
+	return d, true
 }
 
 func (h *Handlers) settingsHistory(c *gin.Context) {
@@ -216,13 +284,29 @@ func (h *Handlers) settingsHistory(c *gin.Context) {
 // how a set-once value replaced by mistake is put back.
 func (h *Handlers) restoreSetting(c *gin.Context) {
 	var req struct {
-		Version int64 `json:"version"`
+		Version int64  `json:"version"`
+		Note    string `json:"note"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil || req.Version <= 0 {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "version required"})
 		return
 	}
-	version, err := h.store.RestoreSetting(c.Request.Context(), c.Param("plugin"), req.Version, actor(c))
+	req.Note = strings.TrimSpace(req.Note)
+	if req.Note == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "say why you are restoring this version; it is kept with the history", "field": "note"})
+		return
+	}
+	plugin := c.Param("plugin")
+	if lowers, err := h.restoreLowers(c, plugin, req.Version); err != nil {
+		fail(c, err)
+		return
+	} else if len(lowers) > 0 {
+		h.requestApproval(c, plugin, lowers, func(user string) (int64, error) {
+			return h.store.RequestRestore(c.Request.Context(), plugin, req.Version, lowers, req.Note, actor(c), user)
+		})
+		return
+	}
+	version, err := h.store.RestoreSetting(c.Request.Context(), plugin, req.Version, req.Note, actor(c))
 	if err != nil {
 		fail(c, err)
 		return

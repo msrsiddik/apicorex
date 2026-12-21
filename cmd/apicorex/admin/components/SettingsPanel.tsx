@@ -2,13 +2,18 @@
 
 import { useCallback, useEffect, useState } from "react";
 import {
+  decideSettingsRequest,
   fetchSettings,
   fetchSettingsHistory,
+  fetchSettingsRequests,
   queueCommand,
   restoreSetting,
   saveSettings,
   type PluginSettings,
   type SettingChange,
+  type SettingRevert,
+  type SettingsRequest,
+  type SettingsSaveResult,
   type SettingView,
 } from "@/lib/api";
 import { Badge } from "@/components/ui/badge";
@@ -16,8 +21,38 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import { EmptyState } from "@/components/ui/empty-state";
-import { relativeTime } from "@/lib/utils";
-import { History, Power, SlidersHorizontal } from "lucide-react";
+import { relativeTime, timeUntil } from "@/lib/utils";
+import { Clock, History, Power, ShieldAlert, SlidersHorizontal } from "lucide-react";
+
+// How long a change lasts: for good, or until Core puts it back.
+const DURATIONS: { label: string; value: string }[] = [
+  { label: "For good", value: "" },
+  { label: "For 30 minutes", value: "30m" },
+  { label: "For 1 hour", value: "1h" },
+  { label: "For 4 hours", value: "4h" },
+  { label: "For 1 day", value: "24h" },
+  { label: "For 7 days", value: "168h" },
+];
+
+// The allowed range and unit, as the plugin's code declares them.
+function bounds(s: SettingView): string | null {
+  const unit = s.unit ? ` ${s.unit}` : "";
+  if (s.min && s.max) return `${s.min}–${s.max}${unit}`;
+  if (s.min) return `at least ${s.min}${unit}`;
+  if (s.max) return `at most ${s.max}${unit}`;
+  if (s.allowed?.length) return `one of: ${s.allowed.join(", ")}`;
+  return s.unit ? `in ${s.unit}` : null;
+}
+
+function riskHint(s: SettingView): string {
+  if (s.safer === "lower") return "Raising it waits for a second admin's approval.";
+  if (s.safer === "higher") return s.type === "bool" ? "Turning it off waits for a second admin's approval." : "Lowering it waits for a second admin's approval.";
+  return "Any change waits for a second admin's approval.";
+}
+
+function pendingText(r: SettingsSaveResult): string {
+  return `${r.message ?? "Waiting for a second admin."} Affects: ${(r.lowers ?? []).join(", ")}.`;
+}
 
 // What a plugin is actually running with for one setting, by the precedence
 // the plugin applies: its environment, then this dashboard, then its default.
@@ -29,11 +64,14 @@ function source(s: SettingView): { label: string; variant: "warn" | "ok" | "defa
 
 export default function SettingsPanel() {
   const [data, setData] = useState<PluginSettings[] | null>(null);
+  const [requests, setRequests] = useState<{ requests: SettingsRequest[]; you: string } | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     try {
-      setData(await fetchSettings());
+      const [settings, reqs] = await Promise.all([fetchSettings(), fetchSettingsRequests()]);
+      setData(settings);
+      setRequests(reqs);
       setError(null);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -44,6 +82,15 @@ export default function SettingsPanel() {
     load();
   }, [load]);
 
+  // /dashboard/settings#identity opens on that plugin's card — the console
+  // links here for the settings that moved out of it.
+  const loaded = data !== null;
+  useEffect(() => {
+    if (!loaded) return;
+    const id = decodeURIComponent(window.location.hash.slice(1));
+    if (id) document.getElementById(id)?.scrollIntoView({ block: "start" });
+  }, [loaded]);
+
   return (
     <div className="flex flex-col gap-5">
       <div>
@@ -51,10 +98,16 @@ export default function SettingsPanel() {
         <p className="text-sm text-muted-foreground">
           What each plugin lets you set here instead of in its environment. A variable set in the
           plugin's environment still wins — that is the way back if this screen is ever unavailable.
-          Changes take effect when the plugin restarts. Secrets are sealed, never shown again, and reach a
-          plugin only when it uses its own key (API keys).
+          Changes take effect when the plugin restarts, or within seconds for a setting the plugin applies
+          live. Secrets are sealed, never shown again, and reach a
+          plugin only when it uses its own key (API keys). Every change needs a reason; one that can weaken
+          security waits for a second admin.
         </p>
       </div>
+
+      {requests && requests.requests.length > 0 && (
+        <PendingRequests list={requests.requests} you={requests.you} onDecided={load} />
+      )}
 
       {error && (
         <div className="rounded-xl border bg-card px-4 py-3.5 text-sm text-danger">
@@ -79,8 +132,10 @@ export default function SettingsPanel() {
 function PluginCard({ p, onSaved }: { p: PluginSettings; onSaved: () => void }) {
   const [draft, setDraft] = useState<Record<string, string>>({});
   const [note, setNote] = useState("");
+  const [temporary, setTemporary] = useState("");
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
+  const [info, setInfo] = useState<string | null>(null);
   const [showHistory, setShowHistory] = useState(false);
 
   const dirty = Object.keys(draft).length > 0;
@@ -88,8 +143,13 @@ function PluginCard({ p, onSaved }: { p: PluginSettings; onSaved: () => void }) 
   const behind = p.loads_settings && p.running_version !== p.version;
 
   async function save() {
+    if (!note.trim()) {
+      setErr("Say why you are making this change.");
+      return;
+    }
     setBusy(true);
     setErr(null);
+    setInfo(null);
     try {
       const values: Record<string, string | null> = {};
       for (const [k, v] of Object.entries(draft)) values[k] = v === "" ? null : v;
@@ -108,9 +168,11 @@ function PluginCard({ p, onSaved }: { p: PluginSettings; onSaved: () => void }) 
         }
         confirm.push(k);
       }
-      await saveSettings(p.plugin, values, note, confirm);
+      const r = await saveSettings(p.plugin, values, note.trim(), confirm, temporary);
+      if (r.pending) setInfo(pendingText(r));
       setDraft({});
       setNote("");
+      setTemporary("");
       onSaved();
     } catch (e) {
       setErr(e instanceof Error ? e.message : String(e));
@@ -130,7 +192,7 @@ function PluginCard({ p, onSaved }: { p: PluginSettings; onSaved: () => void }) 
   }
 
   return (
-    <div className="rounded-xl border bg-card">
+    <div id={p.plugin} className="scroll-mt-4 rounded-xl border bg-card">
       <div className="flex flex-wrap items-start justify-between gap-3 p-5 pb-3">
         <div className="flex flex-col gap-1">
           <div className="flex items-center gap-2">
@@ -177,6 +239,7 @@ function PluginCard({ p, onSaved }: { p: PluginSettings; onSaved: () => void }) 
                 <SettingRow
                   key={s.key}
                   s={s}
+                  revert={p.reverts?.find((r) => r.key === s.key)}
                   draft={draft[s.key]}
                   onChange={(v) => setDraft({ ...draft, [s.key]: v })}
                 />
@@ -200,11 +263,24 @@ function PluginCard({ p, onSaved }: { p: PluginSettings; onSaved: () => void }) 
             <div className="mt-4 flex flex-wrap items-center gap-2">
               <Input
                 className="min-w-[16rem] flex-1"
-                placeholder="Note for the history (optional)"
+                placeholder="Why? (required — kept with the history)"
+                aria-label="Reason for the change"
                 value={note}
                 onChange={(e) => setNote(e.target.value)}
               />
-              <Button size="sm" disabled={busy} onClick={save}>
+              <select
+                className="h-9 rounded-md border border-input bg-background px-2 text-sm"
+                aria-label="How long the change lasts"
+                value={temporary}
+                onChange={(e) => setTemporary(e.target.value)}
+              >
+                {DURATIONS.map((d) => (
+                  <option key={d.value} value={d.value}>
+                    {d.label}
+                  </option>
+                ))}
+              </select>
+              <Button size="sm" disabled={busy || !note.trim()} onClick={save}>
                 Save
               </Button>
               <Button size="sm" variant="ghost" disabled={busy} onClick={() => setDraft({})}>
@@ -213,6 +289,7 @@ function PluginCard({ p, onSaved }: { p: PluginSettings; onSaved: () => void }) 
             </div>
           )}
           {err && <p className="mt-2 text-xs text-danger">{err}</p>}
+          {info && <p className="mt-2 text-xs text-warn-foreground">{info}</p>}
         </div>
       )}
 
@@ -225,7 +302,40 @@ function PluginCard({ p, onSaved }: { p: PluginSettings; onSaved: () => void }) 
   );
 }
 
-function SettingRow({ s, draft, onChange }: { s: SettingView; draft: string | undefined; onChange: (v: string) => void }) {
+// About: what the plugin says the setting is, its range, its risk, and a
+// temporary change still to end.
+function About({ s, revert }: { s: SettingView; revert?: SettingRevert }) {
+  const range = bounds(s);
+  return (
+    <>
+      {s.description && <div className="text-xs text-muted-foreground">{s.description}</div>}
+      {range && <div className="text-xs text-muted-foreground">Allowed: {range}</div>}
+      {s.live && <div className="text-xs text-muted-foreground">Applies within a few seconds, no restart.</div>}
+      {s.risk === "security" && (
+        <div className="mt-0.5 flex items-center gap-1 text-xs text-warn-foreground">
+          <ShieldAlert className="size-3" /> {riskHint(s)}
+        </div>
+      )}
+      {revert && (
+        <div className="mt-0.5 flex items-center gap-1 text-xs text-muted-foreground">
+          <Clock className="size-3" /> Temporary: goes back {timeUntil(revert.revert_at)}
+        </div>
+      )}
+    </>
+  );
+}
+
+function SettingRow({
+  s,
+  revert,
+  draft,
+  onChange,
+}: {
+  s: SettingView;
+  revert?: SettingRevert;
+  draft: string | undefined;
+  onChange: (v: string) => void;
+}) {
   const src = source(s);
   const value = draft ?? s.value;
   const placeholder = s.default ? `default: ${s.default}` : "not set";
@@ -240,7 +350,7 @@ function SettingRow({ s, draft, onChange }: { s: SettingView; draft: string | un
             <Badge variant="outline">secret</Badge>
             {s.set_once && <Badge variant="warn">set-once</Badge>}
           </div>
-          {s.description && <div className="text-xs text-muted-foreground">{s.description}</div>}
+          <About s={s} revert={revert} />
         </td>
         <td className="py-2 pr-3">
           <Input
@@ -268,7 +378,7 @@ function SettingRow({ s, draft, onChange }: { s: SettingView; draft: string | un
     <tr className="border-t align-top">
       <td className="py-2 pr-3">
         <div className="font-mono text-xs">{s.key}</div>
-        {s.description && <div className="text-xs text-muted-foreground">{s.description}</div>}
+        <About s={s} revert={revert} />
       </td>
       <td className="py-2 pr-3">
         {s.type === "bool" ? (
@@ -328,9 +438,17 @@ function SettingsHistory({ plugin, onRestored }: { plugin: string; onRestored: (
 
   async function restore(c: SettingChange) {
     const what = c.cleared ? "cleared" : c.secret ? "the secret value it had" : c.value;
-    if (!window.confirm(`Make ${c.key} ${what} again (version ${c.version})? Saved as a new version; applies at the next restart.`)) return;
+    const reason = window.prompt(
+      `Make ${c.key} ${what} again (version ${c.version})? Saved as a new version; applies at the next restart.\n\nWhy? (required)`,
+    );
+    if (reason === null) return;
+    if (!reason.trim()) {
+      setErr("A restore needs a reason.");
+      return;
+    }
     try {
-      await restoreSetting(plugin, c.version);
+      const r = await restoreSetting(plugin, c.version, reason.trim());
+      if (r.pending) window.alert(pendingText(r));
       load();
       onRestored();
     } catch (e) {
@@ -352,6 +470,10 @@ function SettingsHistory({ plugin, onRestored }: { plugin: string; onRestored: (
                 <span className="text-muted-foreground">cleared</span>
               ) : c.secret ? (
                 <span className="text-muted-foreground">secret set</span>
+              ) : c.previous !== null && c.previous !== undefined ? (
+                <>
+                  <span className="text-muted-foreground line-through">{c.previous}</span> → {c.value}
+                </>
               ) : (
                 c.value
               )}
@@ -369,5 +491,83 @@ function SettingsHistory({ plugin, onRestored }: { plugin: string; onRestored: (
         ))}
       </tbody>
     </table>
+  );
+}
+
+// PendingRequests lists changes waiting for a second admin. The admin who
+// asked can withdraw theirs; anyone else signed in personally can approve or
+// reject it. The dashboard key can reject, never approve.
+function PendingRequests({ list, you, onDecided }: { list: SettingsRequest[]; you: string; onDecided: () => void }) {
+  const [busy, setBusy] = useState<number | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+
+  async function decide(r: SettingsRequest, approve: boolean) {
+    const verb = approve ? "Approve" : r.requested_user === (you || "dashboard-key") ? "Withdraw" : "Reject";
+    if (!window.confirm(`${verb} request #${r.id} for ${r.plugin}?`)) return;
+    setBusy(r.id);
+    setErr(null);
+    try {
+      await decideSettingsRequest(r.id, approve);
+      onDecided();
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e));
+      onDecided();
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  return (
+    <div className="rounded-xl border border-warn-foreground/30 bg-card p-5">
+      <div className="mb-2 flex items-center gap-2 font-semibold">
+        <ShieldAlert className="size-4 text-warn-foreground" /> Waiting for approval
+      </div>
+      <ul className="flex flex-col gap-3">
+        {list.map((r) => {
+          // A key session asks as "dashboard-key" (see adminapi keyUser).
+          const mine = r.requested_user === (you || "dashboard-key");
+          const temp = r.temporary_s ? ` for ${Math.round(r.temporary_s / 60)} min` : "";
+          return (
+            <li key={r.id} className="flex flex-wrap items-start justify-between gap-3 border-t pt-3 first:border-t-0 first:pt-0">
+              <div className="flex flex-col gap-0.5 text-sm">
+                <span>
+                  <span className="font-semibold">{r.plugin}</span>{" "}
+                  {Object.entries(r.values).map(([k, v]) => (
+                    <span key={k} className="mr-2 font-mono text-xs">
+                      {k}={v === null ? "(secret)" : v}
+                      {r.lowers.includes(k) && <Badge variant="warn" className="ml-1">weakens security</Badge>}
+                    </span>
+                  ))}
+                  {r.cleared.map((k) => (
+                    <span key={k} className="mr-2 font-mono text-xs">
+                      {k} cleared
+                      {r.lowers.includes(k) && <Badge variant="warn" className="ml-1">weakens security</Badge>}
+                    </span>
+                  ))}
+                  {temp}
+                </span>
+                <span className="text-xs text-muted-foreground">
+                  “{r.note}” — {r.requested_by}, {relativeTime(r.requested_at)}; lapses {timeUntil(r.expires_at)}
+                </span>
+              </div>
+              <div className="flex gap-2">
+                {!mine && you && (
+                  <Button size="sm" disabled={busy === r.id} onClick={() => decide(r, true)}>
+                    Approve
+                  </Button>
+                )}
+                <Button size="sm" variant="ghost" disabled={busy === r.id} onClick={() => decide(r, false)}>
+                  {mine ? "Withdraw" : "Reject"}
+                </Button>
+              </div>
+            </li>
+          );
+        })}
+      </ul>
+      {!you && (
+        <p className="mt-3 text-xs text-muted-foreground">Approving needs your own console sign-in; the dashboard key can only reject.</p>
+      )}
+      {err && <p className="mt-2 text-xs text-danger">{err}</p>}
+    </div>
   );
 }

@@ -22,7 +22,10 @@ func HasCredential(c *gin.Context) bool {
 	if c.GetHeader("Authorization") != "" {
 		return true
 	}
-	_, err := c.Cookie(TokenCookie)
+	if _, err := c.Cookie(TokenCookie); err == nil {
+		return true
+	}
+	_, err := c.Cookie(ConsoleCookie)
 	return err == nil
 }
 
@@ -50,6 +53,23 @@ func Authenticated(c *gin.Context) bool {
 // carry the user's credentials.
 const TokenCookie = "apicorex_token"
 
+// ConsoleCookie is where Identity's console keeps a personal platform admin's
+// session (zpa_), HttpOnly, Secure and SameSite=Strict, so the page's scripts
+// never hold it. It is read only for zpa_ tokens.
+//
+// A write that rides on it must carry HeaderConsoleRequest and must not come
+// from another site (Sec-Fetch-Site): SameSite=Strict already keeps other
+// sites from sending the cookie, and a custom header cannot be added by a
+// plain form or a cross-origin page without passing CORS.
+const ConsoleCookie = "__Host-apicorex_console"
+
+// HeaderConsoleRequest marks a request as the console's own. It also picks the
+// console cookie over TokenCookie when a browser holds both.
+const HeaderConsoleRequest = "X-Console-Request"
+
+// signOutSuffix ends the path of Identity's API sign-out.
+const signOutSuffix = "/auth/logout"
+
 // signOutPath is the suite's one sign-out, served by Identity.
 const signOutPath = "/logout"
 
@@ -57,11 +77,13 @@ const signOutPath = "/logout"
 // whatever prefix Core serves Identity under.
 const signOutEverywhereSuffix = "/auth/logout-all"
 
-// stepUpVerifySuffix ends the path of Identity's step-up confirmation. The
-// session's proof time is part of the cached introspection, so the cache is
-// dropped once Identity has answered: the request the client repeats right
-// after must carry the new time, not wait out the cache.
-const stepUpVerifySuffix = "/auth/step-up/verify"
+// stepUpVerifySuffix ends the path of Identity's step-up confirmations — a
+// school session's (/auth/step-up/verify) and a platform admin's
+// (/auth/platform/step-up/verify). The session's proof time is part of the
+// cached introspection, so the cache is dropped once Identity has answered:
+// the request the client repeats right after must carry the new time, not wait
+// out the cache.
+const stepUpVerifySuffix = "/step-up/verify"
 
 // HeaderActingUser is CLIENT-supplied input: the PIN-unlocked user the device
 // claims is operating it. It is validated (membership + status) during
@@ -93,9 +115,13 @@ func AuthWithLogin(introspector *auth.Introspector, loginURL string) gin.Handler
 			c.Next()
 			return
 		}
-		tokenStr, ok := deviceToken(c)
+		tokenStr, console, ok := deviceToken(c)
 		if !ok {
 			rejectUnauthenticated(c, loginURL, "missing authorization header")
+			return
+		}
+		if console && !ConsoleWriteOK(c) {
+			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "refused: not a console request"})
 			return
 		}
 		var (
@@ -139,6 +165,10 @@ func AuthWithLogin(introspector *auth.Introspector, loginURL string) gin.Handler
 		if c.Request.Method == http.MethodPost && strings.HasSuffix(c.Request.URL.Path, stepUpVerifySuffix) {
 			defer introspector.Forget(auth.HashToken(tokenStr))
 		}
+		if c.Request.Method == http.MethodPost && strings.HasSuffix(c.Request.URL.Path, signOutSuffix) {
+			// The API sign-out (the console's): same reason as the others.
+			defer introspector.Forget(auth.HashToken(tokenStr))
+		}
 		c.Next()
 	}
 }
@@ -160,8 +190,8 @@ func OptionalAuth(introspector *auth.Introspector) gin.HandlerFunc {
 			c.Next()
 			return
 		}
-		tokenStr, ok := deviceToken(c)
-		if !ok {
+		tokenStr, console, ok := deviceToken(c)
+		if !ok || (console && !ConsoleWriteOK(c)) {
 			c.Next()
 			return
 		}
@@ -195,20 +225,53 @@ func OptionalAuth(introspector *auth.Introspector) gin.HandlerFunc {
 }
 
 // deviceToken pulls the caller's device token from the Authorization header,
-// falling back to the cookie a server-rendered plugin UI sets (see TokenCookie).
+// falling back to the cookie a server-rendered plugin UI sets (see TokenCookie)
+// and then to the console's (see ConsoleCookie). console reports that the
+// token came from the console's cookie.
 //
 // The header takes precedence so an app that sends both is never surprised by a
-// stale cookie left over from a browser session on the same host.
-func deviceToken(c *gin.Context) (string, bool) {
+// stale cookie left over from a browser session on the same host. A request
+// marked as the console's reads the console cookie first: an admin who is
+// also signed in to a school on the same host must not have the console act
+// as that school's user.
+func deviceToken(c *gin.Context) (token string, console bool, ok bool) {
 	if h := c.GetHeader("Authorization"); strings.HasPrefix(h, "Bearer ") {
 		if t := strings.TrimPrefix(h, "Bearer "); t != "" {
-			return t, true
+			return t, false, true
 		}
 	}
-	if t, err := c.Cookie(TokenCookie); err == nil && t != "" {
-		return t, true
+	consoleTok := ""
+	if t, err := c.Cookie(ConsoleCookie); err == nil && strings.HasPrefix(t, "zpa_") {
+		consoleTok = t
 	}
-	return "", false
+	if consoleTok != "" && c.GetHeader(HeaderConsoleRequest) != "" {
+		return consoleTok, true, true
+	}
+	if t, err := c.Cookie(TokenCookie); err == nil && t != "" {
+		return t, false, true
+	}
+	if consoleTok != "" {
+		return consoleTok, true, true
+	}
+	return "", false, false
+}
+
+// ConsoleWriteOK is the console cookie's CSRF rule: reads pass; anything else
+// must say it is the console's (HeaderConsoleRequest) and must not be marked
+// by the browser as coming from another site.
+func ConsoleWriteOK(c *gin.Context) bool {
+	switch c.Request.Method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions:
+		return true
+	}
+	if c.GetHeader(HeaderConsoleRequest) != "1" {
+		return false
+	}
+	switch c.GetHeader("Sec-Fetch-Site") {
+	case "cross-site", "same-site":
+		return false
+	}
+	return true
 }
 
 // SetIdentity stores a resolved identity, the counterpart to IdentityFrom.

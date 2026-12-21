@@ -17,3 +17,15 @@ export function relativeTime(iso: string): string {
   const h = Math.floor(m / 60);
   return `${h}h ago`;
 }
+
+// timeUntil is how long until iso, for something due later ("in 2h 5m").
+export function timeUntil(iso: string): string {
+  const ms = new Date(iso).getTime() - Date.now();
+  if (Number.isNaN(ms)) return "unknown";
+  if (ms <= 0) return "any moment now";
+  const m = Math.ceil(ms / 60000);
+  if (m < 60) return `in ${m}m`;
+  const h = Math.floor(m / 60);
+  if (h < 48) return m % 60 ? `in ${h}h ${m % 60}m` : `in ${h}h`;
+  return `in ${Math.round(h / 24)} days`;
+}

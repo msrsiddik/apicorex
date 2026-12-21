@@ -183,4 +183,45 @@ var migrations = []string{
 		updated_at          TEXT NOT NULL,
 		updated_by          TEXT NOT NULL
 	);`,
+
+	// 9: settings changes that wait, and changes that end. A change that can
+	// weaken security is a request until a second admin approves it
+	// (settings_requests: changes holds what would be stored — sealed for a
+	// secret — and base the key's latest history id when asked, so a change
+	// made meanwhile voids the request). A temporary change leaves a
+	// settings_reverts row: the value to go back to, and the version that
+	// must still be current for the revert to happen. Times to act on are
+	// unix seconds.
+	`CREATE TABLE settings_requests (
+		id             INTEGER PRIMARY KEY AUTOINCREMENT,
+		plugin         TEXT NOT NULL,
+		changes        TEXT NOT NULL,
+		secret         TEXT NOT NULL DEFAULT '[]',
+		base           TEXT NOT NULL DEFAULT '{}',
+		lowers         TEXT NOT NULL DEFAULT '[]',
+		note           TEXT NOT NULL DEFAULT '',
+		temporary_s    INTEGER NOT NULL DEFAULT 0,
+		requested_by   TEXT NOT NULL,
+		requested_user TEXT NOT NULL DEFAULT '',
+		requested_at   TEXT NOT NULL,
+		expires_at     INTEGER NOT NULL,
+		status         TEXT NOT NULL DEFAULT 'pending'
+			CHECK (status IN ('pending', 'approved', 'rejected', 'withdrawn', 'superseded', 'expired')),
+		decided_by     TEXT NOT NULL DEFAULT '',
+		decided_at     TEXT
+	);
+	CREATE INDEX settings_requests_status ON settings_requests (status, plugin);
+
+	CREATE TABLE settings_reverts (
+		id              INTEGER PRIMARY KEY AUTOINCREMENT,
+		plugin          TEXT NOT NULL,
+		key             TEXT NOT NULL,
+		value           TEXT,
+		secret          INTEGER NOT NULL DEFAULT 0,
+		applied_version INTEGER NOT NULL,
+		revert_at       INTEGER NOT NULL,
+		done_at         TEXT,
+		outcome         TEXT NOT NULL DEFAULT ''
+	);
+	CREATE INDEX settings_reverts_due ON settings_reverts (done_at, revert_at);`,
 }

@@ -50,10 +50,15 @@ export function fetchPlugins(): Promise<Plugin[]> {
 }
 
 // ── Dashboard login ──────────────────────────────────────────────────────────
-// A single shared secret key (DASHBOARD_SECRET on Core), not a username/
-// password pair. Logging in exchanges the key for a signed session token
-// (12h TTL) that gates write actions. The key itself is never stored —
-// only the session token, in localStorage.
+// Two ways in:
+//
+//  - A console account (Identity's console, same origin): the console's
+//    HttpOnly cookie rides along on every same-origin request, and Core asks
+//    Identity what the person's role allows. Nothing is stored here. Writes
+//    carry X-Console-Request, which Core requires of anything the cookie
+//    authorizes (a cross-site form cannot add it).
+//  - The shared dashboard key (APICOREX_SECRET), kept as a break-glass: it is
+//    exchanged for a signed session token (12h TTL), kept in localStorage.
 
 const SESSION_STORAGE = "apicorex_dashboard_session";
 
@@ -62,16 +67,61 @@ export function sessionToken(): string {
   return localStorage.getItem(SESSION_STORAGE) || "";
 }
 
-export function clearSession(): void {
+// authHeaders are the headers every dashboard call carries.
+function authHeaders(): Record<string, string> {
+  const h: Record<string, string> = { "X-Console-Request": "1" };
+  const t = sessionToken();
+  if (t) h["Authorization"] = `Bearer ${t}`;
+  return h;
+}
+
+// Who is signed in, as Core sees it.
+export interface SessionInfo {
+  via: "key" | "console";
+  can_write: boolean;
+  user_id?: string;
+  full_name?: string;
+}
+
+let current: SessionInfo | null = null;
+
+export function currentSession(): SessionInfo | null {
+  return current;
+}
+
+export async function clearSession(): Promise<void> {
+  const wasConsole = current?.via === "console" && !sessionToken();
+  current = null;
   localStorage.removeItem(SESSION_STORAGE);
   // best-effort: also clears the session cookie server-side (used to gate
   // /docs), so logging out of the dashboard revokes docs access too
-  fetch("/_core/admin/logout", { method: "POST" }).catch(() => {});
+  await fetch("/_core/admin/logout", { method: "POST" }).catch(() => {});
+  if (wasConsole) {
+    // The console's session is the person's one session on this platform:
+    // signing out here signs out there too, as it would anywhere else.
+    await fetch("/auth/logout", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "X-Console-Request": "1" },
+    }).catch(() => {});
+  }
 }
 
-export async function loginRequired(): Promise<boolean> {
-  const res = await api<{ required: boolean }>("/_core/admin/login-required");
-  return res.required;
+export interface LoginOptions {
+  required: boolean;
+  console: boolean;
+}
+
+export async function loginOptions(): Promise<LoginOptions> {
+  const res = await api<{ required: boolean; console?: boolean }>("/_core/admin/login-required");
+  return { required: res.required, console: !!res.console };
+}
+
+// consoleSignInURL sends the person to the console's sign-in, and back here
+// (to the same screen) afterwards.
+export function consoleSignInURL(): string {
+  const back = window.location.pathname + window.location.search;
+  return "/console/?next=" + encodeURIComponent(back);
 }
 
 export async function login(key: string): Promise<void> {
@@ -87,26 +137,88 @@ export async function login(key: string): Promise<void> {
   localStorage.setItem(SESSION_STORAGE, body.token);
 }
 
-// checkSession validates the stored session token against Core, returning
-// false (rather than throwing) for any failure — an expired/invalid/missing
-// token all just mean "show the login form again".
-export async function checkSession(): Promise<boolean> {
-  const token = sessionToken();
-  if (!token) return false;
+export type SessionCheck =
+  | { state: "ok"; session: SessionInfo }
+  | { state: "none" }
+  // A console account whose role does not include the gateway.
+  | { state: "forbidden"; message: string };
+
+// checkSession asks Core who this browser is signed in as: the stored key
+// session, else the console's cookie. Any failure other than a clear refusal
+// just means "show the login form again".
+export async function checkSession(): Promise<SessionCheck> {
   try {
-    const res = await fetch("/_core/admin/session", {
-      headers: { Authorization: `Bearer ${token}` },
-    });
-    return res.ok;
+    const res = await fetch("/_core/admin/session", { headers: authHeaders(), credentials: "same-origin" });
+    const body = await res.json().catch(() => null);
+    if (res.ok && body) {
+      current = { via: body.via ?? "key", can_write: body.can_write !== false, user_id: body.user_id, full_name: body.full_name };
+      return { state: "ok", session: current };
+    }
+    if (res.status === 401 && sessionToken()) {
+      // The stored key session expired: forget it, then try the console's.
+      localStorage.removeItem(SESSION_STORAGE);
+      return checkSession();
+    }
+    if (res.status === 403 && body?.code === "forbidden") {
+      return { state: "forbidden", message: "Your console role does not include the gateway dashboard. Ask an owner, or use the dashboard key." };
+    }
+    return { state: "none" };
   } catch {
-    return false;
+    return { state: "none" };
   }
 }
 
-async function adminPost(path: string): Promise<void> {
+// ── Step-up ────────────────────────────────────────────────────────────────
+// A console admin's change to Core needs a proof from the last ten minutes;
+// without one Core answers 403 step_up_required. The page registers how to
+// ask (StepUpDialog: passkey or authenticator code, through Identity), and
+// the refused request is sent again once the admin has confirmed.
+
+type StepUpHandler = () => Promise<boolean>;
+let stepUpHandler: StepUpHandler | null = null;
+let stepUpInFlight: Promise<boolean> | null = null;
+
+export function setStepUpHandler(fn: StepUpHandler | null): void {
+  stepUpHandler = fn;
+}
+
+async function askStepUp(): Promise<boolean> {
+  if (!stepUpHandler) return false;
+  if (!stepUpInFlight) {
+    stepUpInFlight = stepUpHandler().finally(() => {
+      stepUpInFlight = null;
+    });
+  }
+  return stepUpInFlight;
+}
+
+function needsStepUp(res: Response, body: any): boolean {
+  return res.status === 403 && !!body && body.code === "step_up_required";
+}
+
+// identityJSON calls one of Identity's console routes through Core, on the
+// console's cookie.
+export async function identityJSON<T>(path: string, body?: unknown): Promise<T> {
   const res = await fetch(path, {
     method: "POST",
-    headers: { Authorization: `Bearer ${sessionToken()}` },
+    credentials: "same-origin",
+    headers: { "X-Console-Request": "1", "Content-Type": "application/json" },
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+  });
+  const out = await res.json().catch(() => null);
+  if (!res.ok) {
+    const err = new Error(out && out.error ? out.error : `request failed (${res.status})`) as Error & { code?: string };
+    err.code = out?.code;
+    throw err;
+  }
+  return out as T;
+}
+
+async function adminPost(path: string, retried = false): Promise<void> {
+  const res = await fetch(path, {
+    method: "POST",
+    headers: authHeaders(),
+    credentials: "same-origin",
   });
   let body: any = null;
   try {
@@ -115,6 +227,7 @@ async function adminPost(path: string): Promise<void> {
     /* no body */
   }
   if (!res.ok) {
+    if (!retried && needsStepUp(res, body) && (await askStepUp())) return adminPost(path, true);
     const msg = body && body.error ? body.error : `request failed (${res.status})`;
     throw new Error(msg);
   }
@@ -132,11 +245,12 @@ export function forceDeregister(pluginID: string): Promise<void> {
 // Every route is behind the dashboard session. A stored DSN never comes back
 // from Core — only dsn_display, with the password replaced.
 
-async function adminJSON<T>(method: string, path: string, body?: unknown): Promise<T> {
+async function adminJSON<T>(method: string, path: string, body?: unknown, retried = false): Promise<T> {
   const res = await fetch(path, {
     method,
+    credentials: "same-origin",
     headers: {
-      Authorization: `Bearer ${sessionToken()}`,
+      ...authHeaders(),
       ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
     },
     body: body !== undefined ? JSON.stringify(body) : undefined,
@@ -148,6 +262,7 @@ async function adminJSON<T>(method: string, path: string, body?: unknown): Promi
     /* no body */
   }
   if (!res.ok) {
+    if (!retried && needsStepUp(res, out) && (await askStepUp())) return adminJSON<T>(method, path, body, true);
     let msg = out && out.error ? out.error : `request failed (${res.status})`;
     // A refusal that names what is in the way says so in the message.
     const details = (out?.still_on_shared ?? out?.failing) as string[] | undefined;
@@ -398,11 +513,29 @@ export interface SettingView {
   enum?: string[];
   secret?: boolean;
   set_once?: boolean;
+  // Bounds and meaning, from the plugin's code: Core enforces them.
+  min?: string;
+  max?: string;
+  allowed?: string[];
+  unit?: string;
+  // "security": a change the unsafe way ("safer" says which way is safe)
+  // waits for a second admin.
+  risk?: "security" | "";
+  safer?: "lower" | "higher" | "";
+  // The plugin applies a change without a restart.
+  live?: boolean;
   value: string;
   set: boolean;
   updated_at?: string;
   updated_by?: string;
   from_env: boolean;
+}
+
+export interface SettingRevert {
+  plugin: string;
+  key: string;
+  revert_at: string;
+  version: number;
 }
 
 export interface PluginSettings {
@@ -413,12 +546,15 @@ export interface PluginSettings {
   version: number;
   running_version: number;
   loads_settings: boolean;
+  reverts: SettingRevert[];
 }
 
 export interface SettingChange {
   version: number;
   key: string;
   value: string | null;
+  // What the key held before this change (null: unset, or a secret).
+  previous: string | null;
   secret: boolean;
   cleared: boolean;
   note: string;
@@ -430,17 +566,52 @@ export function fetchSettings(): Promise<PluginSettings[]> {
   return adminJSON("GET", "/_core/admin/settings");
 }
 
+// A save or restore that would weaken security is not applied: it comes back
+// as a request (pending) for a second admin.
+export interface SettingsSaveResult {
+  version?: number;
+  pending?: number;
+  lowers?: string[];
+  message?: string;
+}
+
 export function saveSettings(
   plugin: string,
   values: Record<string, string | null>,
   note: string,
   confirm: string[] = [],
-): Promise<{ version: number }> {
-  return adminJSON("PUT", `/_core/admin/settings/${enc(plugin)}`, { values, note, confirm });
+  temporary = "",
+): Promise<SettingsSaveResult> {
+  return adminJSON("PUT", `/_core/admin/settings/${enc(plugin)}`, { values, note, confirm, temporary });
 }
 
-export function restoreSetting(plugin: string, version: number): Promise<{ version: number }> {
-  return adminJSON("POST", `/_core/admin/settings/${enc(plugin)}/restore`, { version });
+export function restoreSetting(plugin: string, version: number, note: string): Promise<SettingsSaveResult> {
+  return adminJSON("POST", `/_core/admin/settings/${enc(plugin)}/restore`, { version, note });
+}
+
+export interface SettingsRequest {
+  id: number;
+  plugin: string;
+  // null for a secret: its value is never shown.
+  values: Record<string, string | null>;
+  cleared: string[];
+  secret: string[];
+  lowers: string[];
+  note: string;
+  temporary_s?: number;
+  requested_by: string;
+  requested_user: string;
+  requested_at: string;
+  expires_at: string;
+  status: string;
+}
+
+export function fetchSettingsRequests(): Promise<{ requests: SettingsRequest[]; you: string }> {
+  return adminJSON("GET", "/_core/admin/settings-requests");
+}
+
+export function decideSettingsRequest(id: number, approve: boolean): Promise<{ status: string; version: number }> {
+  return adminJSON("POST", `/_core/admin/settings-requests/${id}/${approve ? "approve" : "reject"}`, {});
 }
 
 export function fetchSettingsHistory(plugin: string): Promise<SettingChange[]> {
@@ -657,12 +828,14 @@ export function takeSnapshot(): Promise<StoreSnapshot> {
 
 // downloadSnapshot fetches with the session header — a plain link would carry
 // none — and hands the browser the file.
-export async function downloadSnapshot(name: string): Promise<void> {
+export async function downloadSnapshot(name: string, retried = false): Promise<void> {
   const res = await fetch(`/_core/admin/store/snapshots/${enc(name)}`, {
-    headers: { Authorization: `Bearer ${sessionToken()}` },
+    headers: authHeaders(),
+    credentials: "same-origin",
   });
   if (!res.ok) {
     const body = await res.json().catch(() => null);
+    if (!retried && needsStepUp(res, body) && (await askStepUp())) return downloadSnapshot(name, true);
     throw new Error(body && body.error ? body.error : `request failed (${res.status})`);
   }
   const url = URL.createObjectURL(await res.blob());

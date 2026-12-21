@@ -11,13 +11,15 @@ import SettingsPanel from "@/components/SettingsPanel";
 import KeysPanel from "@/components/KeysPanel";
 import BackupsPanel from "@/components/BackupsPanel";
 import LoginForm from "@/components/LoginForm";
+import StepUpDialog from "@/components/StepUpDialog";
 import {
   checkSession,
   fetchMetrics,
   fetchPlugins,
-  loginRequired,
+  loginOptions,
   type MetricFamilies,
   type Plugin,
+  type SessionInfo,
 } from "@/lib/api";
 
 const POLL_MS = 10_000;
@@ -52,6 +54,9 @@ const SIDEBAR_KEY = "apicorex_dashboard_sidebar";
 
 export default function Home() {
   const [auth, setAuth] = useState<AuthState>("checking");
+  const [session, setSession] = useState<SessionInfo | null>(null);
+  const [consoleOffered, setConsoleOffered] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
   // The rail is remembered per browser, so a reload does not undo it.
   const [collapsed, setCollapsed] = useState(false);
   useEffect(() => {
@@ -93,17 +98,28 @@ export default function Home() {
   const [metrics, setMetrics] = useState<MetricFamilies | null>(null);
   const [metricsError, setMetricsError] = useState<string | null>(null);
 
-  useEffect(() => {
-    (async () => {
-      const required = await loginRequired().catch(() => false);
-      if (!required) {
-        setAuth("authenticated");
-        return;
-      }
-      const valid = await checkSession();
-      setAuth(valid ? "authenticated" : "unauthenticated");
-    })();
+  const resume = useCallback(async () => {
+    const opts = await loginOptions().catch(() => ({ required: false, console: false }));
+    setConsoleOffered(opts.console);
+    if (!opts.required) {
+      setSession(null);
+      setAuth("authenticated");
+      return;
+    }
+    const check = await checkSession();
+    if (check.state === "ok") {
+      setSession(check.session);
+      setNotice(null);
+      setAuth("authenticated");
+      return;
+    }
+    setNotice(check.state === "forbidden" ? check.message : null);
+    setAuth("unauthenticated");
   }, []);
+
+  useEffect(() => {
+    resume();
+  }, [resume]);
 
   const load = useCallback(async () => {
     try {
@@ -137,15 +153,21 @@ export default function Home() {
   }
 
   if (auth === "unauthenticated") {
-    return <LoginForm onSuccess={() => setAuth("authenticated")} />;
+    return <LoginForm onSuccess={resume} console={consoleOffered} notice={notice} />;
   }
 
   return (
     <div className="flex h-screen">
+      {session?.via === "console" && <StepUpDialog />}
       <Sidebar
         active={section}
         onNavigate={setSection}
-        onLogout={() => setAuth("unauthenticated")}
+        onLogout={() => {
+          setSession(null);
+          setNotice(null);
+          setAuth("unauthenticated");
+        }}
+        session={session}
         collapsed={collapsed}
         onToggleCollapse={toggleCollapsed}
       />

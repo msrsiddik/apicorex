@@ -9,12 +9,14 @@ import (
 	"net/http"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 
 	"github.com/gin-gonic/gin"
 	"github.com/msrsiddik/apicorex/internal/clientaddr"
 	"github.com/msrsiddik/apicorex/internal/config"
 	"github.com/msrsiddik/apicorex/internal/headersig"
+	"github.com/msrsiddik/apicorex/internal/middleware"
 	"github.com/msrsiddik/apicorex/internal/registry"
 	"github.com/msrsiddik/apicorex/internal/secheaders"
 	"github.com/msrsiddik/apicorex/internal/store"
@@ -77,6 +79,7 @@ func (h *Handlers) Mount(admin *gin.RouterGroup) {
 	admin.GET("/commands/:plugin", h.listCommands)
 	admin.GET("/settings", h.listSettings)
 	admin.GET("/settings/:plugin/history", h.settingsHistory)
+	admin.GET("/settings-requests", h.listSettingsRequests)
 	admin.GET("/keys", h.listKeys)
 	admin.GET("/header-signing", h.getHeaderSigning)
 	admin.GET("/cors", h.getCORS)
@@ -94,6 +97,8 @@ func (h *Handlers) Mount(admin *gin.RouterGroup) {
 	w.POST("/commands/:plugin", h.queueCommand)
 	w.PUT("/settings/:plugin", h.saveSettings)
 	w.POST("/settings/:plugin/restore", h.restoreSetting)
+	w.POST("/settings-requests/:id/approve", h.approveSettingsRequest)
+	w.POST("/settings-requests/:id/reject", h.rejectSettingsRequest)
 	w.POST("/keys/:plugin", h.issueKey)
 	w.DELETE("/keys/:plugin/:id", h.revokeKey)
 	w.PUT("/shared-key", h.setSharedKey)
@@ -123,10 +128,25 @@ func (h *Handlers) requireWritable(c *gin.Context) {
 	c.Next()
 }
 
-// actor names who made a change. The dashboard has one shared key, not
-// accounts, so the address is the most there is to tell one session from
-// another.
-func actor(c *gin.Context) string { return "dashboard@" + clientaddr.IPOf(c) }
+func actor(c *gin.Context) string { return Actor(c) }
+
+// Actor names who made a change, for the audit trail and the log.
+//
+// A personal platform admin signed in through the console is named, with
+// their user id ("console:Rahim Uddin (u-1)@203.0.113.5"). The shared key has
+// no person behind it, so for it the address is the most there is to tell one
+// session from another ("dashboard@203.0.113.5").
+func Actor(c *gin.Context) string {
+	ip := clientaddr.IPOf(c)
+	if id := middleware.IdentityFrom(c); id != nil && id.UserID != "" {
+		name := id.UserID
+		if n := strings.TrimSpace(id.FullName); n != "" {
+			name = n + " (" + id.UserID + ")"
+		}
+		return "console:" + name + "@" + ip
+	}
+	return "dashboard@" + ip
+}
 
 // fail maps store errors onto status codes, keeping their messages: they say
 // which field was wrong, or that the master key is missing, which is exactly

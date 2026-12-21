@@ -90,6 +90,9 @@ func main() {
 	cpHandlers := controlplane.New(reg, disp, injector, pluginAPIKey, allowlist, pluginAPIKey, apicorexSecret)
 	cpHandlers.SetStore(st)
 	cpHandlers.SetHeaderSigner(sigHolder)
+	// Personal platform admins sign in to the dashboard with their console
+	// session; APICOREX_SECRET stays as the break-glass.
+	cpHandlers.SetPlatformAuth(introspector)
 	snaps := newSnapshots(st)
 	admin := adminapi.New(st, reg, cpHandlers.LoginEnabled(), adminapi.PgxProber{})
 	if snaps != nil {
@@ -132,6 +135,10 @@ func main() {
 		// gateway with a long tail of one-time/inactive tenants doesn't grow
 		// its per-tenant rate-limiter maps unbounded.
 		disp.RunTenantLimiterSweep(gCtx, 5*time.Minute, 30*time.Minute)
+		return nil
+	})
+	g.Go(func() error {
+		admin.RunSettingReverts(gCtx, 30*time.Second)
 		return nil
 	})
 	if snaps != nil {

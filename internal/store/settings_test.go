@@ -142,7 +142,7 @@ func TestRestoreSecretFromHistory(t *testing.T) {
 	original := hist[0].Version
 	s.SaveSettingsWithSecrets(ctx, "schoolyze", map[string]*string{"PORTAL_TOKEN_KEY": sp("oops")}, sec, "", "dashboard")
 
-	v, err := s.RestoreSetting(ctx, "schoolyze", original, "dashboard")
+	v, err := s.RestoreSetting(ctx, "schoolyze", original, "", "dashboard")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -153,7 +153,7 @@ func TestRestoreSecretFromHistory(t *testing.T) {
 	if v <= original {
 		t.Error("restore did not move the version")
 	}
-	if _, err := s.RestoreSetting(ctx, "accounting", original, "dashboard"); !errors.Is(err, ErrNotFound) {
+	if _, err := s.RestoreSetting(ctx, "accounting", original, "", "dashboard"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("restored another plugin's version: %v", err)
 	}
 }
@@ -167,7 +167,7 @@ func TestRestoreAClear(t *testing.T) {
 	if !hist[0].Cleared {
 		t.Fatalf("clear not marked: %+v", hist[0])
 	}
-	s.RestoreSetting(ctx, "schoolyze", hist[1].Version, "dashboard")
+	s.RestoreSetting(ctx, "schoolyze", hist[1].Version, "", "dashboard")
 	got, _, _ := s.SettingsForPlugin(ctx, "schoolyze", false)
 	if got["PDF_MAX_CONCURRENT"] != "5" {
 		t.Fatalf("%v", got)

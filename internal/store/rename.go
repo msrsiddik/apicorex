@@ -72,6 +72,17 @@ func (s *Store) RenamePlugin(ctx context.Context, from, to, actor string) (Renam
 		if _, err := tx.ExecContext(ctx, `DELETE FROM plugin_declarations WHERE plugin = ?`, to); err != nil {
 			return err
 		}
+		// What waits on the old name — requests, temporary changes to end —
+		// holds values sealed for it and versions of its history: it ends
+		// here, to be asked for again under the new name.
+		if _, err := tx.ExecContext(ctx, `UPDATE settings_requests SET status = 'superseded', decided_by = ?, decided_at = ?
+			WHERE plugin = ? AND status = 'pending'`, actor, now(), from); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE settings_reverts SET done_at = ?, outcome = 'kept: plugin renamed'
+			WHERE plugin = ? AND done_at IS NULL`, now(), from); err != nil {
+			return err
+		}
 
 		// Secrets first, while they still open under the old name.
 		n, err := s.resealRows(ctx, tx, "plugin_settings", "rowid", "value", from, to, func(r resealRow) string {
@@ -220,7 +231,7 @@ func (s *Store) rewriteReferences(ctx context.Context, tx *sql.Tx, from, to, act
 				return nil, err
 			}
 		}
-		if err := writeSetting(ctx, tx, c.plugin, c.key, &stored, c.secret,
+		if _, err := writeSetting(ctx, tx, c.plugin, c.key, &stored, c.secret,
 			"plugin "+from+" renamed to "+to, actor); err != nil {
 			return nil, err
 		}
