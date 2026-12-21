@@ -319,6 +319,25 @@ with backoff — and before the first answer, pause nothing. A paused route
 answers `503 {"code":"paused","switch":"<key>"}`. plugin-go does all of this:
 `FollowSwitches`, `SwitchPaused`, `PauseGate`.
 
+The same answer carries the console's recent **mass sign-outs** (the last 90
+days), for a plugin that keeps sessions of its own — sessions Identity cannot
+see, such as a school portal's guardians:
+
+```json
+"signouts": [ { "id": 7, "scope": "everyone", "at": "2026-12-21T02:10:00Z" },
+              { "id": 8, "scope": "tenant", "tenant_id": "…", "tenant_slug": "demo-school",
+                "at": "2026-12-21T02:15:00Z" },
+              { "id": 9, "scope": "app_version", "below": "1.4.0", "at": "…" } ]
+```
+
+End the sessions each one covers that were issued before its `at`: every
+session (`everyone`), the institution's (`tenant`), or those of apps that
+reported a version older than `below` (`app_version`; a session with no
+version is not older). The version moves when one is added, so a held request
+returns with it. Applying must be safe to repeat — the whole list comes back on
+every change. Staff sessions, which are Identity's, are ended by Identity
+itself. plugin-go: `SwitchesConfig.OnSignOuts`, `SignOuts`, `OlderVersion`.
+
 ---
 
 ## Tenant context — injected headers
