@@ -31,7 +31,8 @@ After registration Core **pulls** this endpoint to learn about the plugin. Retur
   "routes": [
     { "method": "POST", "path": "/invoices",        "public": false, "summary": "Create invoice", "tags": ["billing"] },
     { "method": "GET",  "path": "/invoices/:id",     "public": false },
-    { "method": "POST", "path": "/webhooks/stripe",  "public": true  }
+    { "method": "POST", "path": "/webhooks/stripe",  "public": true  },
+    { "method": "GET",  "path": "/my/results",       "public": false, "accounts": true }
   ],
   "public_paths": ["/webhooks/stripe"],
   "openapi_spec": { },
@@ -384,6 +385,49 @@ Do not confuse the last two — the whole module system rests on the difference:
   identical for every user of that tenant.
 
 On a public route (auth skipped) these headers are absent — check for empty values in your handler.
+
+### Student and guardian accounts — `"accounts": true`
+
+Students and guardians sign in with a phone code to Identity and get an
+**account**, outside any institution. Their access token (`zat_…`, 15 minutes)
+is bound to a key on their device and goes as
+
+```
+Authorization: DPoP zat_…
+DPoP: <proof>
+```
+
+The proof is a JWT (RFC 9449) the device signs for every request: header
+`{"typ":"dpop+jwt","alg":"ES256","jwk":{EC P-256 public key}}`, claims `jti`
+(unique, at most 128 characters), `htm` (the method), `htu` (the URL the client
+called — host and path are compared, not the scheme or query), `iat` (within 60
+seconds of Core's clock) and `ath` (base64url SHA-256 of the token). Core
+resolves the token through Identity, which names the key it is bound to, and
+refuses the request (`401`, `WWW-Authenticate: DPoP error="invalid_dpop_proof"`
+or `error="invalid_token"`) unless the proof is by that key, for this request,
+fresh and not seen before. `Bearer zat_…` is refused.
+
+An account reaches **only the routes whose manifest entry says
+`"accounts": true`** (and public ones). Every other route answers it
+`403 not_for_accounts` at the gateway — a staff route with no permission
+declared would otherwise take any signed-in caller, and a student is one. A
+route open to accounts that also declares a permission still needs it, and an
+account has none.
+
+For an account Core sends no tenant, branch, role, permission or feature
+headers — only:
+
+| Header | Meaning |
+|--------|---------|
+| `X-ApiCoreX-User-Type` | `account` |
+| `X-ApiCoreX-User-ID` | The account ID (`ac_…`), the same as below |
+| `X-ApiCoreX-Account-ID` | The account ID |
+| `X-ApiCoreX-Account-Kind` | `student` or `guardian` |
+| `X-ApiCoreX-Request-ID` | Per-request trace ID |
+
+Signed like the rest. A route open to both staff and accounts tells them apart
+by `X-ApiCoreX-User-Type`. Identity's `GET /accounts/whoami` is such a route,
+for an app to check its token and proofs work through the gateway.
 
 ### `X-ApiCoreX-Step-Up-At` guards sensitive actions
 

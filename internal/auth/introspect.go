@@ -61,6 +61,13 @@ type Identity struct {
 	// seconds), forwarded as X-ApiCoreX-Step-Up-At. Zero when there is no
 	// proof to report.
 	StepUpAt int64 `json:"step_up_at,omitempty"`
+	// AccountID and AccountKind are set for a student's or guardian's
+	// account token (UserType "account"); CnfJKT is the thumbprint of the
+	// device key the token is bound to, which every request's DPoP proof
+	// must be signed by (see internal/dpop).
+	AccountID   string `json:"account_id,omitempty"`
+	AccountKind string `json:"account_kind,omitempty"`
+	CnfJKT      string `json:"cnf_jkt,omitempty"`
 	// TokenHash is the sha256 of the bearer — injected so Identity's logout /
 	// branch-switch can act on the exact token row.
 	TokenHash string `json:"-"`

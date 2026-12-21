@@ -142,6 +142,10 @@ func InjectTenantHeaders(c *gin.Context, schema, nav string) {
 	if id == nil {
 		return
 	}
+	if id.UserType == UserTypeAccount {
+		injectAccountHeaders(c, id)
+		return
+	}
 	h := c.Request.Header
 	h.Del(HeaderActingUser)
 	h.Set(HeaderTenantID, id.TenantID)

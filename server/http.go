@@ -174,6 +174,9 @@ func NewHTTP(
 
 	// strip any client-supplied X-ApiCoreX-* headers (anti-spoofing) on every request
 	engine.Use(middleware.StripSpoofedHeaders())
+	// The path as the client asked for it, before any host rewrite below: an
+	// account's DPoP proof names it.
+	engine.Use(middleware.KeepRequestPath())
 	// The plugin learns the nonce for its <script> tags from this (signed) header.
 	engine.Use(secheaders.PassNonce())
 	// …and the caller's address and network, signed like the rest.

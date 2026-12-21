@@ -1,0 +1,141 @@
+package middleware
+
+import (
+	"errors"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"github.com/msrsiddik/apicorex/internal/auth"
+	"github.com/msrsiddik/apicorex/internal/dpop"
+)
+
+// Accounts — students and guardians, Identity's accounts — present an access
+// token bound to their device key: "Authorization: DPoP zat_…" with a "DPoP"
+// header holding a fresh proof by that key (see internal/dpop). Core resolves
+// the token through Identity like any other, then checks the proof against
+// the key Identity names (cnf.jkt), the method, the URL the client used, the
+// time, the token, and that it was not seen before. The identity has no
+// tenant; it reaches only routes a plugin opened to accounts (see
+// dispatcher), and the plugin gets X-ApiCoreX-Account-ID/-Kind.
+
+// Account headers Core injects for an account's request.
+const (
+	HeaderAccountID   = "X-ApiCoreX-Account-ID"
+	HeaderAccountKind = "X-ApiCoreX-Account-Kind"
+)
+
+// UserTypeAccount is an account's X-ApiCoreX-User-Type.
+const UserTypeAccount = "account"
+
+// accountSessionsPath is Identity's account sign-out route.
+const accountSessionsPath = "/accounts/sessions"
+
+// accountTokenPrefix starts every account access token.
+const accountTokenPrefix = "zat_"
+
+// accountProofs is every proof seen in the last couple of minutes.
+var accountProofs = dpop.NewSeen(200_000)
+
+const requestPathKey = "apicorex_request_path"
+
+// KeepRequestPath remembers the path the client asked for, before a host
+// rewrite (product hosts, custom domains) changes it: a DPoP proof names the
+// URL the client used. Install it ahead of the rewrites.
+func KeepRequestPath() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		c.Set(requestPathKey, c.Request.URL.Path)
+		c.Next()
+	}
+}
+
+func requestPath(c *gin.Context) string {
+	if v, ok := c.Get(requestPathKey); ok {
+		if p, ok := v.(string); ok {
+			return p
+		}
+	}
+	return c.Request.URL.Path
+}
+
+// accountToken reads "Authorization: DPoP <token>". dpopScheme is true when
+// the scheme is DPoP at all — a DPoP-scheme token that is not an account
+// token is refused, never tried as something else.
+func accountToken(c *gin.Context) (token string, dpopScheme bool) {
+	scheme, tok, ok := strings.Cut(c.GetHeader("Authorization"), " ")
+	if !ok || !strings.EqualFold(scheme, "DPoP") {
+		return "", false
+	}
+	if !strings.HasPrefix(tok, accountTokenPrefix) || strings.ContainsAny(tok, " \t") {
+		return "", true
+	}
+	return tok, true
+}
+
+// resolveAccount resolves an account token and checks its proof.
+func resolveAccount(c *gin.Context, introspector *auth.Introspector, token string) (*auth.Identity, error) {
+	if token == "" {
+		return nil, auth.ErrInvalidToken
+	}
+	id, err := introspector.Resolve(c.Request.Context(), auth.HashToken(token), "")
+	if err != nil {
+		return nil, err
+	}
+	if id.UserType != UserTypeAccount || id.AccountID == "" || id.CnfJKT == "" {
+		return nil, auth.ErrInvalidToken
+	}
+	proofs := c.Request.Header.Values("DPoP")
+	if len(proofs) != 1 {
+		return nil, dpop.ErrProof
+	}
+	p, err := dpop.Check(proofs[0], c.Request.Method, c.Request.Host, requestPath(c), token, time.Now())
+	if err != nil {
+		return nil, err
+	}
+	if p.Thumbprint != id.CnfJKT {
+		return nil, dpop.ErrProof
+	}
+	if err := accountProofs.Use(p); err != nil {
+		return nil, err
+	}
+	return id, nil
+}
+
+// rejectAccount answers a refused account request the way RFC 9449 asks.
+func rejectAccount(c *gin.Context, err error) {
+	switch {
+	case errors.Is(err, dpop.ErrProof), errors.Is(err, dpop.ErrReplay):
+		c.Header("WWW-Authenticate", `DPoP error="invalid_dpop_proof", algs="ES256"`)
+		c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": err.Error(), "code": "invalid_dpop_proof"})
+	case errors.Is(err, auth.ErrInvalidToken), errors.Is(err, auth.ErrMembershipRevoked):
+		c.Header("WWW-Authenticate", `DPoP error="invalid_token", algs="ES256"`)
+		c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "invalid token", "code": "invalid_token"})
+	default:
+		c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{"error": "auth unavailable"})
+	}
+}
+
+// injectAccountHeaders is InjectTenantHeaders for an account: who, and of
+// what kind — no tenant, branch, roles or permissions.
+func injectAccountHeaders(c *gin.Context, id *auth.Identity) {
+	h := c.Request.Header
+	h.Del(HeaderActingUser)
+	h.Set(HeaderUserID, id.AccountID)
+	h.Set(HeaderUserType, UserTypeAccount)
+	h.Set(HeaderAccountID, id.AccountID)
+	h.Set(HeaderAccountKind, id.AccountKind)
+	if rid := c.GetHeader("X-Request-ID"); rid != "" {
+		h.Set(HeaderRequestID, rid)
+	}
+}
+
+// forgetOnAccountSignOut drops the cached answer for an account's token once
+// it has signed out (Identity's DELETE /accounts/sessions…), so the token
+// does not outlive the sign-out by the cache's TTL. Deferred: it runs after
+// Identity has answered.
+func forgetOnAccountSignOut(c *gin.Context, introspector *auth.Introspector, token string) {
+	if c.Request.Method == http.MethodDelete && strings.Contains(c.Request.URL.Path, accountSessionsPath) {
+		introspector.Forget(auth.HashToken(token))
+	}
+}

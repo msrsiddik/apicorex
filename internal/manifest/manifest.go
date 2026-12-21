@@ -5,9 +5,12 @@ package manifest
 import "encoding/json"
 
 type Route struct {
-	Method     string   `json:"method"`
-	Path       string   `json:"path"`
-	Public     bool     `json:"public"`
+	Method string `json:"method"`
+	Path   string `json:"path"`
+	Public bool   `json:"public"`
+	// Accounts opens a non-public route to students' and guardians'
+	// accounts; every other non-public route refuses them.
+	Accounts   bool     `json:"accounts,omitempty"`
 	Permission string   `json:"permission,omitempty"` // required permission to call; "" = any authenticated
 	Summary    string   `json:"summary,omitempty"`
 	Tags       []string `json:"tags,omitempty"`

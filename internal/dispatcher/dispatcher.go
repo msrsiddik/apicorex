@@ -42,6 +42,8 @@ type routeEntry struct {
 	method     string // "*" = any
 	pattern    string // e.g. "/auth/login", "/billing/*"
 	public     bool
+	// accounts: a student's or guardian's account may call it.
+	accounts   bool
 	permission string // required permission; "" = any authenticated
 }
 
@@ -193,6 +195,7 @@ func (d *Dispatcher) AddRoutes(pluginID, pluginName, pluginType string, routes [
 			method:     strings.ToUpper(r.Method),
 			pattern:    r.Path,
 			public:     r.Public,
+			accounts:   r.Accounts,
 			permission: r.Permission,
 		})
 	}
@@ -499,6 +502,15 @@ func (d *Dispatcher) Dispatch(c *gin.Context) {
 		return
 	}
 	plugin := entry.pluginName
+
+	// An account reaches only the routes opened to accounts: a route written
+	// for staff with no permission declared would otherwise take any caller
+	// with a valid token, and a student has one.
+	if id := middleware.IdentityFrom(c); id != nil && id.UserType == middleware.UserTypeAccount && !entry.public && !entry.accounts {
+		protection.RequestsRejected.WithLabelValues(plugin, "forbidden").Inc()
+		c.JSON(http.StatusForbidden, gin.H{"error": "not open to student and guardian accounts", "code": "not_for_accounts"})
+		return
+	}
 
 	// Authorization: a non-public route declaring a permission requires the
 	// caller's verified claims to satisfy it. Auth middleware has already run,

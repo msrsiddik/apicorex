@@ -115,6 +115,18 @@ func AuthWithLogin(introspector *auth.Introspector, loginURL string) gin.Handler
 			c.Next()
 			return
 		}
+		// A student's or guardian's device: its token and proof, or nothing.
+		if tok, isDPoP := accountToken(c); isDPoP {
+			id, err := resolveAccount(c, introspector, tok)
+			if err != nil {
+				rejectAccount(c, err)
+				return
+			}
+			c.Set(identityKey, id)
+			defer forgetOnAccountSignOut(c, introspector, tok)
+			c.Next()
+			return
+		}
 		tokenStr, console, ok := deviceToken(c)
 		if !ok {
 			rejectUnauthenticated(c, loginURL, "missing authorization header")
@@ -187,6 +199,14 @@ func AuthWithLogin(introspector *auth.Introspector, loginURL string) gin.Handler
 func OptionalAuth(introspector *auth.Introspector) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		if introspector == nil {
+			c.Next()
+			return
+		}
+		if tok, isDPoP := accountToken(c); isDPoP {
+			if id, err := resolveAccount(c, introspector, tok); err == nil {
+				c.Set(identityKey, id)
+				defer forgetOnAccountSignOut(c, introspector, tok)
+			}
 			c.Next()
 			return
 		}
