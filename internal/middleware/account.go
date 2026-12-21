@@ -3,6 +3,7 @@ package middleware
 import (
 	"errors"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -125,6 +126,11 @@ func injectAccountHeaders(c *gin.Context, id *auth.Identity) {
 	h.Set(HeaderUserType, UserTypeAccount)
 	h.Set(HeaderAccountID, id.AccountID)
 	h.Set(HeaderAccountKind, id.AccountKind)
+	// When the device last proved it is the person (its step-up key or a
+	// code), for plugin-go's RequireStepUp. A client's own was stripped.
+	if id.StepUpAt > 0 {
+		h.Set(HeaderStepUpAt, strconv.FormatInt(id.StepUpAt, 10))
+	}
 	if rid := c.GetHeader("X-Request-ID"); rid != "" {
 		h.Set(HeaderRequestID, rid)
 	}
@@ -132,10 +138,13 @@ func injectAccountHeaders(c *gin.Context, id *auth.Identity) {
 
 // forgetOnAccountSignOut drops the cached answer for an account's token once
 // it has signed out (Identity's DELETE /accounts/sessions…), so the token
-// does not outlive the sign-out by the cache's TTL. Deferred: it runs after
-// Identity has answered.
+// does not outlive the sign-out by the cache's TTL, and once it has stepped
+// up (POST …/step-up/verify), so the request repeated next carries the new
+// time. Deferred: it runs after Identity has answered.
 func forgetOnAccountSignOut(c *gin.Context, introspector *auth.Introspector, token string) {
-	if c.Request.Method == http.MethodDelete && strings.Contains(c.Request.URL.Path, accountSessionsPath) {
+	switch {
+	case c.Request.Method == http.MethodDelete && strings.Contains(c.Request.URL.Path, accountSessionsPath),
+		c.Request.Method == http.MethodPost && strings.HasSuffix(c.Request.URL.Path, stepUpVerifySuffix):
 		introspector.Forget(auth.HashToken(token))
 	}
 }

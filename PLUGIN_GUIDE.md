@@ -423,6 +423,7 @@ headers — only:
 | `X-ApiCoreX-User-ID` | The account ID (`ac_…`), the same as below |
 | `X-ApiCoreX-Account-ID` | The account ID |
 | `X-ApiCoreX-Account-Kind` | `student` or `guardian` |
+| `X-ApiCoreX-Step-Up-At` | When the device last proved it is the person (below); absent if never |
 | `X-ApiCoreX-Request-ID` | Per-request trace ID |
 
 Signed like the rest. A route open to both staff and accounts tells them apart
@@ -444,6 +445,13 @@ your window, with `403` and `{"code": "step_up_required", "max_age_seconds":
 600, "step_up": "/auth/step-up"}`; the client confirms and repeats the request.
 Core drops its cached introspection when a confirmation succeeds, so the repeat
 carries the new time.
+
+For an account the proof is the device's: signing in with a code sets it, then
+its step-up key (a Keystore key behind the fingerprint or screen lock) or a code
+to the account's phone, through Identity's `/accounts/step-up` (`GET` for the
+state, `POST …/challenge` and `POST …/verify` with the key's signature, or
+`POST …/code` then `…/verify` with the code). `RequireStepUp` points an account
+there (`"step_up": "/accounts/step-up"`).
 
 It is absent when someone other than the session's owner is using the device
 (a PIN switch): the owner's proof is not theirs. Trust it only with header

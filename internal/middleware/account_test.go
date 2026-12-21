@@ -46,7 +46,8 @@ func TestAccountProofUsesThePathAsAsked(t *testing.T) {
 	var calls atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
-		json.NewEncoder(w).Encode(auth.Identity{UserID: "ac_1", UserType: "account", AccountID: "ac_1", AccountKind: "student", CnfJKT: thumb}) //nolint:errcheck
+		json.NewEncoder(w).Encode(auth.Identity{UserID: "ac_1", UserType: "account", AccountID: "ac_1", AccountKind: "student", CnfJKT: thumb, //nolint:errcheck
+			StepUpAt: 1700000000 + int64(calls.Load())})
 	}))
 	defer srv.Close()
 	intro := auth.NewIntrospector(stubLookup{url: srv.URL}, "test-key")
@@ -57,7 +58,15 @@ func TestAccountProofUsesThePathAsAsked(t *testing.T) {
 		c.Next()
 	}, Auth(intro))
 	r.GET("/edu/links", func(c *gin.Context) { c.Status(http.StatusOK) })
-	r.NoRoute(OptionalAuth(intro), func(c *gin.Context) { c.Status(http.StatusOK) })
+	// Routing happened before the rewrite: everything lands here.
+	var stepUpAt string
+	r.NoRoute(OptionalAuth(intro), func(c *gin.Context) {
+		if id := IdentityFrom(c); id != nil {
+			injectAccountHeaders(c, id)
+			stepUpAt = c.GetHeader(HeaderStepUpAt)
+		}
+		c.Status(http.StatusOK)
+	})
 	do := func(method, path, htu string) int {
 		req := httptest.NewRequest(method, path, nil)
 		req.Host = "panel.example.com"
@@ -87,5 +96,22 @@ func TestAccountProofUsesThePathAsAsked(t *testing.T) {
 	do("GET", "/links", "https://panel.example.com/links")
 	if calls.Load() != 2 {
 		t.Fatalf("not forgotten after sign-out: %d introspections", calls.Load())
+	}
+	if stepUpAt != "1700000002" {
+		t.Fatalf("step-up time: %q", stepUpAt)
+	}
+	// So does a step-up: the next request carries the new time.
+	if code := do("POST", "/accounts/step-up/verify", "https://panel.example.com/accounts/step-up/verify"); code != http.StatusOK {
+		t.Fatalf("step up: %d", code)
+	}
+	do("GET", "/links", "https://panel.example.com/links")
+	if calls.Load() != 3 || stepUpAt != "1700000003" {
+		t.Fatalf("not forgotten after step-up: %d introspections, %q", calls.Load(), stepUpAt)
+	}
+	// Any other public POST keeps it.
+	do("POST", "/accounts/notices/read", "https://panel.example.com/accounts/notices/read")
+	do("GET", "/links", "https://panel.example.com/links")
+	if calls.Load() != 3 {
+		t.Fatalf("forgotten for nothing: %d", calls.Load())
 	}
 }
