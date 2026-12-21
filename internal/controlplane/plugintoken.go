@@ -53,6 +53,24 @@ func (s *tokenSigner) verify(token string) (string, error) {
 	return pluginID, nil
 }
 
+// issuedAt is when a token verify accepted was issued: its expiry less the
+// lifetime. Zero for a token it cannot read.
+func (s *tokenSigner) issuedAt(token string) time.Time {
+	raw, err := base64.RawURLEncoding.DecodeString(token)
+	if err != nil {
+		return time.Time{}
+	}
+	parts := strings.Split(string(raw), ".")
+	if len(parts) != 3 {
+		return time.Time{}
+	}
+	exp, err := strconv.ParseInt(parts[1], 10, 64)
+	if err != nil {
+		return time.Time{}
+	}
+	return time.Unix(exp, 0).Add(-s.ttl)
+}
+
 func (s *tokenSigner) sign(payload string) string {
 	mac := hmac.New(sha256.New, s.secret)
 	mac.Write([]byte(payload))

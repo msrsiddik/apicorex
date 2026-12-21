@@ -58,9 +58,10 @@ type Handlers struct {
 	// can use the dashboard without the shared key. nil accepts only the key.
 	platform PlatformAuth
 	// The last break-glass answer for key sessions (see keyOpen).
-	bgMu    sync.Mutex
-	bgOpen  bool
-	bgUntil time.Time
+	bgMu        sync.Mutex
+	bgOpen      bool
+	bgNotBefore int64
+	bgUntil     time.Time
 }
 
 // SetFloodGuard limits wrong dashboard secrets per address.
@@ -300,7 +301,7 @@ func (h *Handlers) login(c *gin.Context) {
 			h.bgUntil = time.Time{}
 			h.bgMu.Unlock()
 		case !ans.Open:
-			h.rememberBreakGlass(false)
+			h.rememberBreakGlass(false, ans.SessionsNotBefore)
 			log.Printf("[controlplane] dashboard: key login from %s refused — break-glass closed (%s)", addr.IP, ans.Reason)
 			c.JSON(http.StatusForbidden, gin.H{
 				"error": "the dashboard key is switched off: sign in with your console account",
@@ -308,7 +309,7 @@ func (h *Handlers) login(c *gin.Context) {
 			})
 			return
 		default:
-			h.rememberBreakGlass(true)
+			h.rememberBreakGlass(true, ans.SessionsNotBefore)
 		}
 	}
 	log.Printf("[controlplane] dashboard: login with the key from %s", addr.IP)
@@ -350,8 +351,7 @@ func (h *Handlers) RequireDashboardSession(c *gin.Context) {
 	}
 	if token, err := c.Cookie(sessionCookieName); err == nil && token != "" {
 		if _, err := h.sessionSigner.verify(token); err == nil {
-			if !h.keyOpen(c) {
-				keyClosed(c)
+			if !h.keySession(c, token) {
 				return
 			}
 			c.Next()
@@ -399,8 +399,7 @@ func (h *Handlers) requireSession(c *gin.Context) {
 	}
 	// A key session lasts 12 hours; the break-glass can close in that time
 	// (a second owner finishes setting up), and the session ends with it.
-	if !h.keyOpen(c) {
-		keyClosed(c)
+	if !h.keySession(c, token) {
 		return
 	}
 	c.Next()

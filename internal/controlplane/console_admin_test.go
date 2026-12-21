@@ -29,9 +29,10 @@ type stubPlatform struct {
 	err   error
 	calls int
 
-	bgClosed bool
-	bgErr    error
-	bgUses   []bool // each question asked: true when it reported a use
+	bgClosed    bool
+	bgNotBefore int64
+	bgErr       error
+	bgUses      []bool // each question asked: true when it reported a use
 }
 
 func (s *stubPlatform) BreakGlass(_ context.Context, use bool, ip, ua string) (*auth.BreakGlassAnswer, error) {
@@ -42,7 +43,7 @@ func (s *stubPlatform) BreakGlass(_ context.Context, use bool, ip, ua string) (*
 	if ip == "" {
 		return nil, errors.New("no address passed on")
 	}
-	return &auth.BreakGlassAnswer{Open: !s.bgClosed, Mode: "auto", Reason: "test"}, nil
+	return &auth.BreakGlassAnswer{Open: !s.bgClosed, Mode: "auto", Reason: "test", SessionsNotBefore: s.bgNotBefore}, nil
 }
 
 func (s *stubPlatform) Resolve(_ context.Context, hash, acting string) (*auth.Identity, error) {
@@ -369,6 +370,65 @@ func TestDashboardKeySessionEndsWhenClosed(t *testing.T) {
 	rig.stub.bgErr = errors.New("connection refused")
 	if w := rig.do("GET", "/_core/admin/session", bearer(key)); w.Code != http.StatusOK {
 		t.Fatalf("Identity down: %d, want 200", w.Code)
+	}
+}
+
+// Signing everyone out in Identity ends the key sessions issued before it,
+// once the cached answer runs out; one issued after goes on, and so does a
+// sign-out already heard of while Identity is down.
+func TestDashboardKeySessionEndsWithEveryoneSignedOut(t *testing.T) {
+	rig := newConsoleRig(t)
+	old := rig.h.sessionSigner.issue("dashboard")
+	if w := rig.do("GET", "/_core/admin/session", bearer(old)); w.Code != http.StatusOK {
+		t.Fatalf("before: %d", w.Code)
+	}
+	rig.stub.bgNotBefore = time.Now().Unix()
+	if w := rig.do("GET", "/_core/admin/session", bearer(old)); w.Code != http.StatusOK {
+		t.Fatalf("within the cache: %d, want 200", w.Code)
+	}
+	rig.h.bgUntil = time.Time{}
+	w := rig.do("GET", "/_core/admin/session", bearer(old))
+	if w.Code != http.StatusUnauthorized || jsonOf(t, w)["code"] != "signed_out" {
+		t.Fatalf("after everyone signed out: %d %s", w.Code, w.Body)
+	}
+	keyCookie := func(r *http.Request) { r.AddCookie(&http.Cookie{Name: sessionCookieName, Value: old}) }
+	if w := rig.do("GET", "/docs", keyCookie); w.Code != http.StatusUnauthorized {
+		t.Fatalf("docs on an old key cookie: %d", w.Code)
+	}
+
+	// Issued after the sign-out: goes on.
+	rig.stub.bgNotBefore = time.Now().Add(-time.Hour).Unix()
+	rig.h.bgUntil = time.Time{}
+	fresh := rig.h.sessionSigner.issue("dashboard")
+	if w := rig.do("GET", "/_core/admin/session", bearer(fresh)); w.Code != http.StatusOK {
+		t.Fatalf("a session issued after: %d", w.Code)
+	}
+	if w := rig.do("GET", "/_core/admin/session", bearer(old)); w.Code != http.StatusOK {
+		t.Fatalf("issued after an older sign-out: %d", w.Code)
+	}
+
+	// Identity down: the last sign-out heard of still holds.
+	rig.stub.bgNotBefore = time.Now().Unix()
+	rig.h.bgUntil = time.Time{}
+	rig.do("GET", "/_core/admin/session", bearer(old))
+	rig.h.bgUntil = time.Time{}
+	rig.stub.bgErr = errors.New("connection refused")
+	if w := rig.do("GET", "/_core/admin/session", bearer(old)); w.Code != http.StatusUnauthorized {
+		t.Fatalf("Identity down after a sign-out: %d, want 401", w.Code)
+	}
+}
+
+func TestKeySessionIssuedAt(t *testing.T) {
+	s := newTokenSigner("k", 12*time.Hour)
+	before := time.Now().Add(-time.Second)
+	at := s.issuedAt(s.issue("dashboard"))
+	if at.Before(before) || at.After(time.Now().Add(time.Second)) {
+		t.Errorf("issued at %v, want about now", at)
+	}
+	for _, bad := range []string{"", "!!", "YS5i", "YS5iLmM"} {
+		if !s.issuedAt(bad).IsZero() {
+			t.Errorf("%q read as issued", bad)
+		}
 	}
 }
 

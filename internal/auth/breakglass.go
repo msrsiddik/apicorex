@@ -15,6 +15,9 @@ type BreakGlassAnswer struct {
 	Mode        string `json:"mode"`
 	Reason      string `json:"reason"`
 	ReadyOwners int    `json:"ready_owners"`
+	// SessionsNotBefore is when everyone was last signed out (unix seconds,
+	// 0 never): a key session issued before it is over.
+	SessionsNotBefore int64 `json:"sessions_not_before,omitempty"`
 }
 
 type breakGlassRequest struct {

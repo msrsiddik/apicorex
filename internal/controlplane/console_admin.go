@@ -59,32 +59,54 @@ func (h *Handlers) SetPlatformAuth(p PlatformAuth) { h.platform = p }
 // key session already signed in, before Identity is asked again.
 const breakGlassRecheck = time.Minute
 
-// keyOpen reports whether the dashboard key may be used now, for a session
-// signed in with it before. Identity unreachable keeps it open: that is what
-// the key is for.
-func (h *Handlers) keyOpen(c *gin.Context) bool {
+// keyOpen reports whether the dashboard key may be used now, and when
+// everyone was last signed out (unix seconds, 0 never), for a session signed
+// in with it before. Identity unreachable keeps it open: that is what the key
+// is for.
+func (h *Handlers) keyOpen(c *gin.Context) (bool, int64) {
 	if h.platform == nil {
-		return true
+		return true, 0
 	}
 	h.bgMu.Lock()
 	if time.Now().Before(h.bgUntil) {
-		open := h.bgOpen
+		open, nb := h.bgOpen, h.bgNotBefore
 		h.bgMu.Unlock()
-		return open
+		return open, nb
 	}
+	nb := h.bgNotBefore
 	h.bgMu.Unlock()
 	ans, err := h.platform.BreakGlass(c.Request.Context(), false, clientaddr.IPOf(c), c.Request.UserAgent())
 	if err != nil {
-		return true
+		// Unreachable: open, but a sign-out already heard of still holds.
+		return true, nb
 	}
-	h.rememberBreakGlass(ans.Open)
-	return ans.Open
+	h.rememberBreakGlass(ans.Open, ans.SessionsNotBefore)
+	return ans.Open, ans.SessionsNotBefore
 }
 
-func (h *Handlers) rememberBreakGlass(open bool) {
+func (h *Handlers) rememberBreakGlass(open bool, notBefore int64) {
 	h.bgMu.Lock()
-	h.bgOpen, h.bgUntil = open, time.Now().Add(breakGlassRecheck)
+	h.bgOpen, h.bgNotBefore, h.bgUntil = open, notBefore, time.Now().Add(breakGlassRecheck)
 	h.bgMu.Unlock()
+}
+
+// keySession checks a session signed in with the key: refused when the key
+// is switched off, or when everyone was signed out after it was issued. It
+// has answered when it returns false.
+func (h *Handlers) keySession(c *gin.Context, token string) bool {
+	open, notBefore := h.keyOpen(c)
+	if !open {
+		keyClosed(c)
+		return false
+	}
+	if notBefore > 0 && h.sessionSigner.issuedAt(token).Unix() <= notBefore {
+		c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{
+			"error": "everyone was signed out: sign in again",
+			"code":  "signed_out",
+		})
+		return false
+	}
+	return true
 }
 
 // keyClosed answers a key session refused because the key is switched off.
