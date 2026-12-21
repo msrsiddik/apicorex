@@ -156,6 +156,10 @@ func AuthWithLogin(introspector *auth.Introspector, loginURL string) gin.Handler
 			rejectUnauthenticated(c, loginURL, "invalid token")
 			return
 		}
+		if err == nil && id.CnfJKT != "" {
+			// A device-bound token without its proof — a copy off the phone.
+			err = auth.ErrInvalidToken
+		}
 		switch {
 		case errors.Is(err, auth.ErrMembershipRevoked):
 			rejectUnauthenticated(c, loginURL, "membership revoked")
@@ -237,7 +241,8 @@ func OptionalAuth(introspector *auth.Introspector) gin.HandlerFunc {
 			c.Next()
 			return
 		}
-		if err == nil {
+		// A device-bound token without its proof stays anonymous.
+		if err == nil && id.CnfJKT == "" {
 			c.Set(identityKey, id)
 		}
 		c.Next()

@@ -115,3 +115,119 @@ func TestAccountProofUsesThePathAsAsked(t *testing.T) {
 		t.Fatalf("forgotten for nothing: %d", calls.Load())
 	}
 }
+
+// A tutor's switched tenant token is bound to the app's key: it works only as
+// "DPoP zdt_…" with a proof by that key, and then it is a tenant identity.
+// As a bearer it is refused; an unbound one never comes with DPoP.
+func TestBoundTenantToken(t *testing.T) {
+	gin.SetMode(gin.ReleaseMode)
+	priv, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	b := func(n *big.Int) string { return base64.RawURLEncoding.EncodeToString(n.FillBytes(make([]byte, 32))) }
+	jwk := map[string]string{"kty": "EC", "crv": "P-256", "x": b(priv.X), "y": b(priv.Y)}
+	h := sha256.Sum256([]byte(`{"crv":"P-256","kty":"EC","x":"` + jwk["x"] + `","y":"` + jwk["y"] + `"}`))
+	thumb := base64.RawURLEncoding.EncodeToString(h[:])
+	other, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	ojwk := map[string]string{"kty": "EC", "crv": "P-256", "x": b(other.X), "y": b(other.Y)}
+
+	const bound, plain, acct = "zdt_bound", "zdt_plain", "zat_tenantish"
+	const boundAccount, otherKind = "zdt_accountish", "zpa_bound"
+	var calls atomic.Int32
+	var boundActing []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		var in struct {
+			TokenHash string `json:"token_hash"`
+			Acting    string `json:"acting_user_id"`
+		}
+		json.NewDecoder(r.Body).Decode(&in) //nolint:errcheck
+		id := auth.Identity{TenantID: "t_1", TenantSlug: "tuition", SchemaName: "tenant_tuition", UserID: "u_1",
+			UserType: "tenant_user", Roles: []string{}, Permissions: []string{"x.read"}, Features: []string{}}
+		// Permissive on purpose: Core's own checks are under test.
+		switch in.TokenHash {
+		case auth.HashToken(bound):
+			boundActing = append(boundActing, in.Acting)
+			id.CnfJKT = thumb
+		case auth.HashToken(acct), auth.HashToken(otherKind):
+			id.CnfJKT = thumb
+		case auth.HashToken(boundAccount):
+			id = auth.Identity{UserID: "ac_1", UserType: "account", AccountID: "ac_1", AccountKind: "student", CnfJKT: thumb}
+		case auth.HashToken(plain):
+		default:
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		json.NewEncoder(w).Encode(id) //nolint:errcheck
+	}))
+	defer srv.Close()
+	intro := auth.NewIntrospector(stubLookup{url: srv.URL}, "test-key")
+	r := gin.New()
+	var tenantID, userType string
+	capture := func(c *gin.Context) {
+		tenantID, userType = "", ""
+		InjectTenantHeaders(c, "tenant_tuition", "")
+		tenantID, userType = c.GetHeader(HeaderTenantID), c.GetHeader(HeaderUserType)
+		c.Status(http.StatusOK)
+	}
+	r.Use(KeepRequestPath())
+	r.GET("/edu/classes", Auth(intro), capture)
+	r.NoRoute(OptionalAuth(intro), capture)
+	do := func(method, path, scheme, token string, key *ecdsa.PrivateKey, kjwk map[string]string) int {
+		req := httptest.NewRequest(method, path, nil)
+		req.Host = "api.example.com"
+		req.Header.Set("Authorization", scheme+" "+token)
+		req.Header.Set(HeaderActingUser, "u_someone_else")
+		if key != nil {
+			req.Header.Set("DPoP", accountProof(t, key, kjwk, method, "https://api.example.com"+path, token))
+		}
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		return w.Code
+	}
+	if code := do("GET", "/edu/classes", "DPoP", bound, priv, jwk); code != http.StatusOK || tenantID != "t_1" || userType != "tenant_user" {
+		t.Fatalf("bound with its proof: %d %q %q", code, tenantID, userType)
+	}
+	// Resolved for its owner only: the client's acting user is not sent.
+	if len(boundActing) != 1 || boundActing[0] != "" {
+		t.Fatalf("acting users sent for a bound token: %q", boundActing)
+	}
+	for name, code := range map[string]int{
+		"bound as a bearer":       do("GET", "/edu/classes", "Bearer", bound, nil, nil),
+		"bound without a proof":   do("GET", "/edu/classes", "DPoP", bound, nil, nil),
+		"bound, another key":      do("GET", "/edu/classes", "DPoP", bound, other, ojwk),
+		"unbound with DPoP":       do("GET", "/edu/classes", "DPoP", plain, priv, jwk),
+		"account token, a tenant": do("GET", "/edu/classes", "DPoP", acct, priv, jwk),
+		"unknown":                 do("GET", "/edu/classes", "DPoP", "zdt_nope", priv, jwk),
+		"another prefix":          do("GET", "/edu/classes", "DPoP", otherKind, priv, jwk),
+		"tenant prefix, account":  do("GET", "/edu/classes", "DPoP", boundAccount, priv, jwk),
+	} {
+		if code != http.StatusUnauthorized {
+			t.Errorf("%s: %d", name, code)
+		}
+	}
+	// The unbound kind keeps working as a bearer.
+	if code := do("GET", "/edu/classes", "Bearer", plain, nil, nil); code != http.StatusOK || tenantID != "t_1" {
+		t.Fatalf("unbound bearer: %d %q", code, tenantID)
+	}
+	// On a public route a bound bearer is nobody.
+	if code := do("GET", "/public", "Bearer", bound, nil, nil); code != http.StatusOK || tenantID != "" {
+		t.Fatalf("bound bearer on a public route: %d %q", code, tenantID)
+	}
+	if code := do("GET", "/public", "DPoP", bound, priv, jwk); code != http.StatusOK || tenantID != "t_1" {
+		t.Fatalf("bound on a public route: %d %q", code, tenantID)
+	}
+	// Signing out forgets the cached answer; any other POST keeps it.
+	before := calls.Load()
+	do("POST", "/auth/step-up/start", "DPoP", bound, priv, jwk)
+	do("GET", "/edu/classes", "DPoP", bound, priv, jwk)
+	if calls.Load() != before {
+		t.Fatalf("forgotten for nothing: %d → %d", before, calls.Load())
+	}
+	for _, p := range []string{"/auth/logout", "/auth/logout-all"} {
+		before := calls.Load()
+		do("POST", p, "DPoP", bound, priv, jwk)
+		do("GET", "/edu/classes", "DPoP", bound, priv, jwk)
+		if calls.Load() == before {
+			t.Fatalf("not forgotten after %s", p)
+		}
+	}
+}

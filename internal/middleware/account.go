@@ -20,6 +20,11 @@ import (
 // time, the token, and that it was not seen before. The identity has no
 // tenant; it reaches only routes a plugin opened to accounts (see
 // dispatcher), and the plugin gets X-ApiCoreX-Account-ID/-Kind.
+//
+// A tutor's or staff member's app works the same way for its tenant tokens:
+// Identity's POST /auth/switch mints a "zdt_" token bound to the app's device
+// key, sent as "Authorization: DPoP zdt_…" with a proof. Once checked it is an
+// ordinary tenant identity. Such a token sent as a bearer is refused.
 
 // Account headers Core injects for an account's request.
 const (
@@ -35,6 +40,10 @@ const accountSessionsPath = "/accounts/sessions"
 
 // accountTokenPrefix starts every account access token.
 const accountTokenPrefix = "zat_"
+
+// boundTokenPrefix starts a tenant token, which comes with a DPoP proof only
+// when it is bound to a device key (cnf.jkt).
+const boundTokenPrefix = "zdt_"
 
 // accountProofs is every proof seen in the last couple of minutes.
 var accountProofs = dpop.NewSeen(200_000)
@@ -68,7 +77,7 @@ func accountToken(c *gin.Context) (token string, dpopScheme bool) {
 	if !ok || !strings.EqualFold(scheme, "DPoP") {
 		return "", false
 	}
-	if !strings.HasPrefix(tok, accountTokenPrefix) || strings.ContainsAny(tok, " \t") {
+	if !(strings.HasPrefix(tok, accountTokenPrefix) || strings.HasPrefix(tok, boundTokenPrefix)) || strings.ContainsAny(tok, " \t") {
 		return "", true
 	}
 	return tok, true
@@ -83,7 +92,12 @@ func resolveAccount(c *gin.Context, introspector *auth.Introspector, token strin
 	if err != nil {
 		return nil, err
 	}
-	if id.UserType != UserTypeAccount || id.AccountID == "" || id.CnfJKT == "" {
+	if strings.HasPrefix(token, boundTokenPrefix) {
+		// A tenant token comes this way only when it is bound to a key.
+		if id.UserType == UserTypeAccount || id.CnfJKT == "" {
+			return nil, auth.ErrInvalidToken
+		}
+	} else if id.UserType != UserTypeAccount || id.AccountID == "" || id.CnfJKT == "" {
 		return nil, auth.ErrInvalidToken
 	}
 	proofs := c.Request.Header.Values("DPoP")
@@ -144,7 +158,10 @@ func injectAccountHeaders(c *gin.Context, id *auth.Identity) {
 func forgetOnAccountSignOut(c *gin.Context, introspector *auth.Introspector, token string) {
 	switch {
 	case c.Request.Method == http.MethodDelete && strings.Contains(c.Request.URL.Path, accountSessionsPath),
-		c.Request.Method == http.MethodPost && strings.HasSuffix(c.Request.URL.Path, stepUpVerifySuffix):
+		c.Request.Method == http.MethodPost && strings.HasSuffix(c.Request.URL.Path, stepUpVerifySuffix),
+		// A bound tenant token signing out, here or everywhere.
+		c.Request.Method == http.MethodPost && strings.HasSuffix(c.Request.URL.Path, signOutSuffix),
+		c.Request.Method == http.MethodPost && strings.HasSuffix(c.Request.URL.Path, signOutEverywhereSuffix):
 		introspector.Forget(auth.HashToken(token))
 	}
 }

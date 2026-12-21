@@ -386,6 +386,16 @@ Do not confuse the last two — the whole module system rests on the difference:
 
 On a public route (auth skipped) these headers are absent — check for empty values in your handler.
 
+**Device-bound tenant tokens.** A tutor or staff member signed in to the app
+once (Identity's `POST /auth/session`) switches into each place they work with
+`POST /auth/switch`. The token it gets (`zdt_…`) is bound to the app's device
+key and goes as `Authorization: DPoP zdt_…` with a DPoP proof, exactly as an
+account's below; once Core has checked the proof the request is an ordinary
+tenant request with the headers above. Such a token sent as `Bearer` is
+refused (`401`), and one that is not bound is refused with `DPoP`. Nothing
+changes for a plugin: it sees the same headers either way. The token ends when
+the app session does.
+
 ### Student and guardian accounts — `"accounts": true`
 
 Students and guardians sign in with a phone code to Identity and get an
