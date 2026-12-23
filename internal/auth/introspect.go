@@ -41,6 +41,9 @@ type Identity struct {
 	TenantID   string `json:"tenant_id"`
 	TenantSlug string `json:"tenant_slug"`
 	TenantName string `json:"tenant_name,omitempty"`
+	// Edition is the tenant's product, "school" or "tutor" (Lite), sent on
+	// as X-ApiCoreX-Edition.
+	Edition    string `json:"edition,omitempty"`
 	SchemaName string `json:"schema_name"`
 	BranchID   string `json:"branch_id,omitempty"`
 	BranchSlug string `json:"branch_slug,omitempty"`
@@ -57,6 +60,9 @@ type Identity struct {
 	// alongside permissions because they ride the same introspection call —
 	// every plugin gets them with no extra request and no new trust boundary.
 	Features []string `json:"features"`
+	// MaxStudents is the plan's cap on active students; 0 is none. Sent on
+	// as X-ApiCoreX-Max-Students.
+	MaxStudents int `json:"max_students,omitempty"`
 	// StepUpAt is when the session's owner last proved who they are (unix
 	// seconds), forwarded as X-ApiCoreX-Step-Up-At. Zero when there is no
 	// proof to report.

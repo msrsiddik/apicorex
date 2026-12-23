@@ -56,7 +56,9 @@ func newIdentityStub(t *testing.T) *httptest.Server {
 		default:
 			json.NewEncoder(w).Encode(auth.Identity{
 				TenantID: "t_1", TenantSlug: "acme", SchemaName: "tenant_acme",
-				BranchID: "br_1", BranchSlug: "main",
+				Edition:     "tutor",
+				MaxStudents: 30,
+				BranchID:    "br_1", BranchSlug: "main",
 				UserID: "u_owner", UserType: "tenant_user",
 				Roles: []string{"owner"}, Permissions: []string{"*:*"},
 				Features: []string{"schoolyze:attendance", "schoolyze:fees"},

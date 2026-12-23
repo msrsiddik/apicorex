@@ -15,6 +15,13 @@ const (
 	// HeaderTenantName and HeaderBranchName are display names for a panel's
 	// header; the slugs beside them identify, and are not meant to be read.
 	HeaderTenantName = "X-ApiCoreX-Tenant-Name"
+	// HeaderEdition is the tenant's product: "school" or "tutor" (Lite).
+	// Absent when Identity did not say (an Identity older than editions);
+	// a plugin reads that as a school.
+	HeaderEdition = "X-ApiCoreX-Edition"
+	// HeaderMaxStudents is the tenant's plan's cap on active students (a
+	// Lite tutor's plan). Absent when there is none.
+	HeaderMaxStudents = "X-ApiCoreX-Max-Students"
 	HeaderSchema     = "X-ApiCoreX-Schema"
 	// HeaderTenantSchema carries the tenant's BASE schema (tenant_<slug>),
 	// alongside HeaderSchema's per-plugin one.
@@ -161,6 +168,12 @@ func InjectTenantHeaders(c *gin.Context, schema, nav string) {
 	h.Set(HeaderBranchSlug, id.BranchSlug)
 	if id.TenantName != "" {
 		h.Set(HeaderTenantName, id.TenantName)
+	}
+	if id.Edition != "" {
+		h.Set(HeaderEdition, id.Edition)
+	}
+	if id.MaxStudents > 0 {
+		h.Set(HeaderMaxStudents, strconv.Itoa(id.MaxStudents))
 	}
 	if id.BranchName != "" {
 		h.Set(HeaderBranchName, id.BranchName)
