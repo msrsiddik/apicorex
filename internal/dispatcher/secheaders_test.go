@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/gin-gonic/gin"
@@ -45,6 +46,7 @@ func TestDispatch_CSPNonceAndSecurityHeaders(t *testing.T) {
 		got <- s
 		w.Header().Set("Content-Security-Policy", "sandbox")
 		w.Header().Set("X-Frame-Options", "ALLOWALL")
+		w.Header().Set("Permissions-Policy", "camera=*, microphone=*")
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer plugin.Close()
@@ -90,5 +92,21 @@ func TestDispatch_CSPNonceAndSecurityHeaders(t *testing.T) {
 	}
 	if w.Header().Get("Content-Security-Policy-Report-Only") == "" {
 		t.Error("Core's report-only policy missing")
+	}
+	// The plugin's pages may ask for the camera on this origin; its own
+	// wider policy is dropped.
+	if got := w.Header().Values("Permissions-Policy"); len(got) != 1 || got[0] != secheaders.PluginPermissions {
+		t.Errorf("Permissions-Policy = %v, want Core's plugin policy alone", got)
+	}
+	if !strings.Contains(secheaders.PluginPermissions, "camera=(self)") || !strings.Contains(secheaders.PluginPermissions, "microphone=()") {
+		t.Errorf("plugin policy %q: camera on this origin only, the rest off", secheaders.PluginPermissions)
+	}
+
+	// Core's own responses keep the camera off.
+	engine.GET("/core-page", func(c *gin.Context) { c.Status(http.StatusOK) })
+	w = httptest.NewRecorder()
+	engine.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/core-page", nil))
+	if got := w.Header().Get("Permissions-Policy"); !strings.Contains(got, "camera=()") {
+		t.Errorf("Core's page Permissions-Policy = %q, want camera=()", got)
 	}
 }

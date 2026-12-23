@@ -662,6 +662,7 @@ func (d *Dispatcher) Dispatch(c *gin.Context) {
 	req, deadline := withHeaderDeadline(req, requestTimeout)
 	defer deadline.done()
 	rec := &statusRecorder{ResponseWriter: c.Writer, status: http.StatusOK, onHeader: deadline.stop}
+	secheaders.ForPlugin(c.Writer.Header())
 	pluginEntry.Proxy.ServeHTTP(rec, req)
 	span.SetAttributes(attribute.Int("http.status_code", rec.status))
 

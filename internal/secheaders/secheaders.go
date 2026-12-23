@@ -94,6 +94,17 @@ var fixed = map[string]string{
 	"Cross-Origin-Opener-Policy": "same-origin-allow-popups",
 }
 
+// PluginPermissions is the Permissions-Policy on what a plugin serves: the
+// same as Core's, except that the plugin's own pages may use the camera (a
+// staff panel scanning a student's join QR, accounts tracker 3.8). Only this
+// origin — never a frame or another site — and the browser still asks the
+// person first. A plugin cannot choose its own: StripPluginHeaders drops it.
+const PluginPermissions = "camera=(self), microphone=(), geolocation=(), payment=(), usb=(), browsing-topics=()"
+
+// ForPlugin sets the Permissions-Policy for a response a plugin is about to
+// write, in place of Core's.
+func ForPlugin(h http.Header) { h.Set("Permissions-Policy", PluginPermissions) }
+
 // Policy is the CSP for one nonce. Scripts: this origin's files, and inline
 // ones only with the nonce. 'unsafe-eval' stays until the panels' Alpine.js
 // moves to its CSP build; it does not let an injected <script> or onclick=
