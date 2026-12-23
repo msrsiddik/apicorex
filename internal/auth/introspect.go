@@ -34,6 +34,19 @@ var ErrUnavailable = errors.New("auth unavailable")
 // role changes take effect within this window.
 const cacheTTL = 30 * time.Second
 
+// pendingTTL is cacheTTL for an account device still waiting for approval:
+// once another device lets it in, it should not wait half a minute more for
+// its records.
+const pendingTTL = 3 * time.Second
+
+// ttlFor is how long an answer is kept.
+func ttlFor(id *Identity) time.Duration {
+	if id != nil && id.UserType == "account" && !id.AccountApproved {
+		return pendingTTL
+	}
+	return cacheTTL
+}
+
 // Identity is the resolved request identity Core injects as X-ApiCoreX-*
 // headers: tenant/branch scope from the device token, user/roles/permissions
 // from the ACTING user (fresh from Identity's DB).
@@ -74,6 +87,11 @@ type Identity struct {
 	AccountID   string `json:"account_id,omitempty"`
 	AccountKind string `json:"account_kind,omitempty"`
 	CnfJKT      string `json:"cnf_jkt,omitempty"`
+	// AccountApproved is true when the account's device is approved (its
+	// first device, or one an approved device let in), forwarded as
+	// X-ApiCoreX-Account-Approved. A device that signed in with the phone's
+	// code alone is still waiting; plugins keep records from it.
+	AccountApproved bool `json:"account_approved,omitempty"`
 	// TokenHash is the sha256 of the bearer — injected so Identity's logout /
 	// branch-switch can act on the exact token row.
 	TokenHash string `json:"-"`
@@ -152,7 +170,7 @@ func (i *Introspector) Resolve(ctx context.Context, tokenHash, actingUserID stri
 				delete(i.cache, k)
 			}
 		}
-		i.cache[key] = cacheEntry{id: id, err: err, exp: now.Add(cacheTTL)}
+		i.cache[key] = cacheEntry{id: id, err: err, exp: now.Add(ttlFor(id))}
 		i.mu.Unlock()
 	}
 	return id, err

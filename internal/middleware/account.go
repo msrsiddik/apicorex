@@ -30,6 +30,10 @@ import (
 const (
 	HeaderAccountID   = "X-ApiCoreX-Account-ID"
 	HeaderAccountKind = "X-ApiCoreX-Account-Kind"
+	// HeaderAccountApproved is "true" for an approved device's request, and
+	// absent while the device waits for approval (plugin-go's
+	// RequireApprovedAccount).
+	HeaderAccountApproved = "X-ApiCoreX-Account-Approved"
 )
 
 // UserTypeAccount is an account's X-ApiCoreX-User-Type.
@@ -140,6 +144,10 @@ func injectAccountHeaders(c *gin.Context, id *auth.Identity) {
 	h.Set(HeaderUserType, UserTypeAccount)
 	h.Set(HeaderAccountID, id.AccountID)
 	h.Set(HeaderAccountKind, id.AccountKind)
+	h.Del(HeaderAccountApproved)
+	if id.AccountApproved {
+		h.Set(HeaderAccountApproved, "true")
+	}
 	// When the device last proved it is the person (its step-up key or a
 	// code), for plugin-go's RequireStepUp. A client's own was stripped.
 	if id.StepUpAt > 0 {

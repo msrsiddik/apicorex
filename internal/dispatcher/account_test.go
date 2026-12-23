@@ -76,7 +76,7 @@ func TestDispatch_Accounts(t *testing.T) {
 		switch in.TokenHash {
 		case auth.HashToken(token):
 			json.NewEncoder(w).Encode(auth.Identity{UserID: "ac_1", UserType: "account", AccountID: "ac_1", //nolint:errcheck
-				AccountKind: "guardian", CnfJKT: dev.thumb, Roles: []string{}, Permissions: []string{}, Features: []string{}})
+				AccountKind: "guardian", AccountApproved: true, CnfJKT: dev.thumb, Roles: []string{}, Permissions: []string{}, Features: []string{}})
 		case auth.HashToken("zat_staffish"):
 			// A token Identity answers for, but not as an account.
 			json.NewEncoder(w).Encode(auth.Identity{TenantID: "t_1", UserID: "u_1", UserType: "tenant_user", //nolint:errcheck
@@ -154,12 +154,13 @@ func TestDispatch_Accounts(t *testing.T) {
 	}
 	if h.Get(middleware.HeaderAccountID) != "ac_1" || h.Get(middleware.HeaderAccountKind) != "guardian" ||
 		h.Get(middleware.HeaderUserType) != "account" || h.Get(middleware.HeaderTenantID) != "" ||
-		h.Get(middleware.HeaderPermissions) != "" || h.Get("DPoP") == "" {
+		h.Get(middleware.HeaderPermissions) != "" || h.Get("DPoP") == "" || h.Get(middleware.HeaderAccountApproved) != "true" {
 		t.Fatalf("plugin saw: %v", h)
 	}
 	// A spoofed account header from the client is gone.
-	hdr := map[string]string{middleware.HeaderAccountID: "ac_admin"}
-	if code, _, h := call("GET", "/edu/open", hdr); code != http.StatusOK || h.Get(middleware.HeaderAccountID) != "" {
+	hdr := map[string]string{middleware.HeaderAccountID: "ac_admin", middleware.HeaderAccountApproved: "true"}
+	if code, _, h := call("GET", "/edu/open", hdr); code != http.StatusOK || h.Get(middleware.HeaderAccountID) != "" ||
+		h.Get(middleware.HeaderAccountApproved) != "" {
 		t.Fatalf("spoofed header: %d %v", code, h)
 	}
 	// A public route with a good proof knows the account; with a bad one,

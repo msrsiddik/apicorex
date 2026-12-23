@@ -231,3 +231,19 @@ func TestBoundTenantToken(t *testing.T) {
 		}
 	}
 }
+
+// Only an approved device's request says so; a waiting one's never does,
+// whatever the client sent.
+func TestAccountApprovedHeader(t *testing.T) {
+	gin.SetMode(gin.ReleaseMode)
+	for _, approved := range []bool{true, false} {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest("GET", "/edu/links", nil)
+		c.Request.Header.Set(HeaderAccountApproved, "true")
+		injectAccountHeaders(c, &auth.Identity{UserID: "ac_1", UserType: "account", AccountID: "ac_1", AccountKind: "student", AccountApproved: approved})
+		want := map[bool]string{true: "true", false: ""}[approved]
+		if got := c.Request.Header.Get(HeaderAccountApproved); got != want {
+			t.Errorf("approved %v: header %q", approved, got)
+		}
+	}
+}
