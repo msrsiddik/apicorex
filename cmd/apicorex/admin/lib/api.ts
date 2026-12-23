@@ -59,18 +59,42 @@ export function fetchPlugins(): Promise<Plugin[]> {
 //    authorizes (a cross-site form cannot add it).
 //  - The shared dashboard key (APICOREX_SECRET), kept as a break-glass: it is
 //    exchanged for a signed session token (12h TTL), kept in localStorage.
+//  - A console account where the console could not set its cookie: plain http
+//    at an address other than localhost (the tailnet, the LAN), where the
+//    browser drops a __Host- cookie. The console then keeps its zpa_ session
+//    in this origin's localStorage, and the dashboard sends it as a Bearer,
+//    which Core takes as it takes the cookie.
 
 const SESSION_STORAGE = "apicorex_dashboard_session";
+// Where Identity's console keeps its session when it has no cookie.
+const CONSOLE_TOKEN = "apicorex_admin_token";
 
 export function sessionToken(): string {
   if (typeof window === "undefined") return "";
   return localStorage.getItem(SESSION_STORAGE) || "";
 }
 
+// skipConsoleToken: the console's stored token was refused while a cookie
+// may still be good (a Bearer wins over the cookie at Core).
+let skipConsoleToken = false;
+
+// consoleToken is the console's stored zpa_ session, if it keeps one.
+function consoleToken(): string {
+  if (typeof window === "undefined" || skipConsoleToken) return "";
+  const t = localStorage.getItem(CONSOLE_TOKEN) || "";
+  return t.startsWith("zpa_") ? t : "";
+}
+
+// bearer is what goes in Authorization: the key session, else the console's
+// stored session; none when the console's cookie carries it.
+function bearer(): string {
+  return sessionToken() || consoleToken();
+}
+
 // authHeaders are the headers every dashboard call carries.
 function authHeaders(): Record<string, string> {
   const h: Record<string, string> = { "X-Console-Request": "1" };
-  const t = sessionToken();
+  const t = bearer();
   if (t) h["Authorization"] = `Bearer ${t}`;
   return h;
 }
@@ -102,7 +126,7 @@ export async function clearSession(): Promise<void> {
     await fetch("/auth/logout", {
       method: "POST",
       credentials: "same-origin",
-      headers: { "X-Console-Request": "1" },
+      headers: authHeaders(),
     }).catch(() => {});
   }
 }
@@ -144,7 +168,7 @@ export type SessionCheck =
   | { state: "forbidden"; message: string };
 
 // checkSession asks Core who this browser is signed in as: the stored key
-// session, else the console's cookie. Any failure other than a clear refusal
+// session, else the console's stored session, else the console's cookie. Any failure other than a clear refusal
 // just means "show the login form again".
 export async function checkSession(): Promise<SessionCheck> {
   try {
@@ -157,6 +181,11 @@ export async function checkSession(): Promise<SessionCheck> {
     if (res.status === 401 && sessionToken()) {
       // The stored key session expired: forget it, then try the console's.
       localStorage.removeItem(SESSION_STORAGE);
+      return checkSession();
+    }
+    if (res.status === 401 && consoleToken()) {
+      // The console's stored session is over; its cookie may not be.
+      skipConsoleToken = true;
       return checkSession();
     }
     if (res.status === 403 && body?.code === "forbidden") {
@@ -197,12 +226,13 @@ function needsStepUp(res: Response, body: any): boolean {
 }
 
 // identityJSON calls one of Identity's console routes through Core, on the
-// console's cookie.
+// console's cookie, or its stored session where it keeps one.
 export async function identityJSON<T>(path: string, body?: unknown): Promise<T> {
+  const t = consoleToken();
   const res = await fetch(path, {
     method: "POST",
     credentials: "same-origin",
-    headers: { "X-Console-Request": "1", "Content-Type": "application/json" },
+    headers: { "X-Console-Request": "1", "Content-Type": "application/json", ...(t ? { Authorization: `Bearer ${t}` } : {}) },
     body: body !== undefined ? JSON.stringify(body) : undefined,
   });
   const out = await res.json().catch(() => null);
