@@ -3,6 +3,7 @@ package clientaddr
 import (
 	"compress/gzip"
 	"context"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -222,6 +223,155 @@ func TestUnattributedWhenAProxyWasNotConfigured(t *testing.T) {
 		e.ServeHTTP(httptest.NewRecorder(), req(cs.remote, xff...))
 		if a.Unattributed != cs.want {
 			t.Errorf("hops %d remote %s xff %q: unattributed %v", cs.hops, cs.remote, cs.xff, a.Unattributed)
+		}
+	}
+}
+
+func proxies(t *testing.T, s string) []*net.IPNet {
+	t.Helper()
+	p, err := ParseProxies(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func reqCF(remote, cf string, xff ...string) *http.Request {
+	r := req(remote, xff...)
+	if cf != "" {
+		r.Header.Set(HeaderConnectingIP, cf)
+	}
+	return r
+}
+
+// Behind cloudflared: the edge's CF-Connecting-IP is the caller, but only
+// from the tunnel's own address. The same header from anywhere else — a
+// caller reaching Core past the tunnel — is ignored, and so is their
+// X-Forwarded-For.
+func TestConnectingIPOnlyFromTrustedProxies(t *testing.T) {
+	r := &Resolver{Hops: 1, Proxies: proxies(t, "172.31.250.10, 10.9.0.0/16")}
+	cases := []struct {
+		name   string
+		remote string
+		cf     string
+		xff    []string
+		want   string
+	}{
+		{"tunnel names the caller", "172.31.250.10:4000", "37.111.200.9", []string{"6.6.6.6, 37.111.200.9"}, "37.111.200.9"},
+		{"header beats a forged chain", "172.31.250.10:4000", "37.111.200.9", []string{"6.6.6.6"}, "37.111.200.9"},
+		{"v6 caller", "[::ffff:172.31.250.10]:4000", "2001:db8::7", nil, "2001:db8::7"},
+		{"inside a trusted range", "10.9.3.4:1", "203.0.113.20", nil, "203.0.113.20"},
+		{"trusted, no CF header: the hops rule", "172.31.250.10:4000", "", []string{"6.6.6.6, 198.51.100.3"}, "198.51.100.3"},
+		{"trusted, nothing at all: the socket", "172.31.250.10:4000", "", nil, "172.31.250.10"},
+		{"trusted, header not an address", "172.31.250.10:4000", "unknown", []string{"198.51.100.3"}, "198.51.100.3"},
+		{"spoof from a public peer", "203.0.113.5:4000", "1.1.1.1", []string{"1.1.1.1"}, "203.0.113.5"},
+		{"spoof from the docker gateway", "172.18.0.1:4000", "1.1.1.1", []string{"1.1.1.1"}, "172.18.0.1"},
+		{"spoof from loopback", "127.0.0.1:4000", "1.1.1.1", nil, "127.0.0.1"},
+	}
+	for _, c := range cases {
+		if got := r.IP(reqCF(c.remote, c.cf, c.xff...)); got != c.want {
+			t.Errorf("%s: got %q, want %q", c.name, got, c.want)
+		}
+	}
+	// Two CF-Connecting-IP headers were not written by the edge alone.
+	rq := req("172.31.250.10:1")
+	rq.Header.Add(HeaderConnectingIP, "1.1.1.1")
+	rq.Header.Add(HeaderConnectingIP, "37.111.200.9")
+	if got := (&Resolver{Proxies: r.Proxies}).IP(rq); got != "172.31.250.10" {
+		t.Errorf("two CF-Connecting-IP headers: %q", got)
+	}
+}
+
+// Without TRUSTED_PROXIES nothing changes, and CF-Connecting-IP is never read.
+func TestConnectingIPIgnoredWithoutTrustedProxies(t *testing.T) {
+	for _, hops := range []int{0, 1} {
+		r := &Resolver{Hops: hops}
+		if got := r.IP(reqCF("172.18.0.1:1", "1.1.1.1")); got != "172.18.0.1" {
+			t.Errorf("hops %d: CF-Connecting-IP believed: %q", hops, got)
+		}
+	}
+}
+
+// What plugins get, end to end: the edge's address, signed as Core's own;
+// a caller's own X-ApiCoreX-Client-IP never survives.
+func TestPassHeadersCarriesTheTunnelsCaller(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	r := &Resolver{Proxies: proxies(t, "172.31.250.10")}
+	e := gin.New()
+	var seen http.Header
+	e.Use(r.Resolve(), PassHeaders())
+	e.GET("/", func(c *gin.Context) { seen = c.Request.Header.Clone() })
+	rq := reqCF("172.31.250.10:1", "37.111.200.9")
+	rq.Header.Set(HeaderIP, "1.1.1.1")
+	e.ServeHTTP(httptest.NewRecorder(), rq)
+	if got := seen.Get(HeaderIP); got != "37.111.200.9" {
+		t.Errorf("through the tunnel: %q", got)
+	}
+	rq = reqCF("172.18.0.1:1", "1.1.1.1")
+	rq.Header.Set(HeaderIP, "1.1.1.1")
+	e.ServeHTTP(httptest.NewRecorder(), rq)
+	if got := seen.Get(HeaderIP); got != "172.18.0.1" {
+		t.Errorf("past the tunnel: %q", got)
+	}
+}
+
+// A private peer outside the list that names a caller is a proxy Core was
+// not told about; the tunnel itself, or a trusted peer with nothing to say,
+// is not.
+func TestUnattributedWithTrustedProxies(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	r := &Resolver{Proxies: proxies(t, "172.31.250.10")}
+	cases := []struct {
+		remote, cf, xff string
+		want            bool
+	}{
+		{"172.18.0.1:1", "1.1.1.1", "", true},
+		{"172.18.0.1:1", "", "1.1.1.1", true},
+		{"172.18.0.1:1", "", "", false},
+		{"172.31.250.10:1", "37.111.200.9", "", false},
+		{"172.31.250.10:1", "", "", false},
+		{"172.31.250.10:1", "unknown", "", false}, // the tunnel, with nothing readable
+		{"203.0.113.5:1", "1.1.1.1", "", false},
+	}
+	for _, cs := range cases {
+		e := gin.New()
+		var a Addr
+		e.Use(r.Resolve())
+		e.GET("/", func(c *gin.Context) { a = Of(c) })
+		var xff []string
+		if cs.xff != "" {
+			xff = []string{cs.xff}
+		}
+		e.ServeHTTP(httptest.NewRecorder(), reqCF(cs.remote, cs.cf, xff...))
+		if a.Unattributed != cs.want {
+			t.Errorf("remote %s cf %q xff %q: unattributed %v", cs.remote, cs.cf, cs.xff, a.Unattributed)
+		}
+	}
+	// Without the list, CF-Connecting-IP from a private peer flags it too.
+	e := gin.New()
+	var a Addr
+	e.Use((&Resolver{}).Resolve())
+	e.GET("/", func(c *gin.Context) { a = Of(c) })
+	e.ServeHTTP(httptest.NewRecorder(), reqCF("172.18.0.1:1", "1.1.1.1"))
+	if !a.Unattributed {
+		t.Errorf("CF-Connecting-IP through an unconfigured proxy was not flagged")
+	}
+}
+
+func TestParseProxies(t *testing.T) {
+	got, err := ParseProxies(" 172.31.250.10 , 10.0.0.0/8,fd00:1::/64,127.0.0.1,")
+	if err != nil || len(got) != 4 {
+		t.Fatalf("%v %v", got, err)
+	}
+	if got[0].String() != "172.31.250.10/32" || got[3].String() != "127.0.0.1/32" {
+		t.Errorf("single addresses: %v %v", got[0], got[3])
+	}
+	if p, err := ParseProxies(""); err != nil || len(p) != 0 {
+		t.Errorf("empty: %v %v", p, err)
+	}
+	for _, bad := range []string{"x", "10.0.0.0/33", "0.0.0.0/0", "10.0.0.0/7", "::/0", "fd00::/8", "1.1.1.1", "173.245.48.0/20", "2001:db8::1"} {
+		if _, err := ParseProxies(bad); err == nil {
+			t.Errorf("ParseProxies(%q) accepted", bad)
 		}
 	}
 }

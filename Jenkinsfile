@@ -67,6 +67,7 @@ pipeline {
         // ── Gateway ─────────────────────────────────────────────────────────
         string(name: 'CORE_PORT', defaultValue: '', description: 'Host+container port for Core (compose default: 9999)')
         string(name: 'TRUSTED_PROXY_HOPS', defaultValue: '1', description: 'Proxies in front of Core (Caddy = 1; 0 only if Core faces the network). Too low: every caller looks like the proxy and anonymous requests go unlimited. Too high: callers pick their own address.')
+        string(name: 'TRUSTED_PROXIES', defaultValue: '', description: 'Peers allowed to name the caller (CF-Connecting-IP / X-Forwarded-For): private addresses or CIDRs on Core\'s network, e.g. the cloudflared container of docker-compose.tunnel.yml (172.31.250.10). Never the docker gateway. Empty = the TRUSTED_PROXY_HOPS rule alone.')
         string(name: 'ASN_DIR', defaultValue: '', description: 'Host directory with ip2asn-combined.tsv.gz (iptoasn.com, `make asn`). Empty = ./data/asn; missing file = no ASN data.')
         string(name: 'CORE_BIND', defaultValue: '', description: 'Interface the gateway port publishes on (compose default: 0.0.0.0). Do not set 127.0.0.1 while plugins reach Core through host.docker.internal — see docker-compose.yml.')
         string(name: 'CORS_ALLOWED_ORIGINS', defaultValue: '', description: 'Comma-separated browser origins allowed cross-origin (empty: none; more can be added on the dashboard)')
@@ -223,6 +224,7 @@ pipeline {
                 ONDEMAND_TLS_PORT = "${params.ONDEMAND_TLS_PORT}"
                 CORE_BIND = "${params.CORE_BIND}"
                 TRUSTED_PROXY_HOPS = "${params.TRUSTED_PROXY_HOPS}"
+                TRUSTED_PROXIES = "${params.TRUSTED_PROXIES}"
                 ASN_DIR = "${params.ASN_DIR}"
                 OTEL_EXPORTER_OTLP_ENDPOINT = "${params.OTEL_EXPORTER_OTLP_ENDPOINT}"
                 CONFIG_FILE = "${params.CONFIG_FILE}"

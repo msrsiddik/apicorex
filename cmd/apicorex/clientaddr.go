@@ -13,18 +13,26 @@ import (
 )
 
 // clientAddrs reads how many proxies stand in front of Core
-// (TRUSTED_PROXY_HOPS) and, if ASN_DB_PATH names an ip2asn file, which
-// network each address belongs to. A bad hop count stops start-up: guessing
-// it either trusts the caller's own header or ignores the real one.
+// (TRUSTED_PROXY_HOPS), which peers may name the caller (TRUSTED_PROXIES)
+// and, if ASN_DB_PATH names an ip2asn file, which network each address
+// belongs to. A bad hop count or proxy list stops start-up: guessing either
+// trusts the caller's own header or ignores the real one.
 func clientAddrs(ctx context.Context) *clientaddr.Resolver {
 	hops, err := clientaddr.ParseHops(os.Getenv("TRUSTED_PROXY_HOPS"))
 	if err != nil {
 		log.Fatalf("[core] %v", err)
 	}
-	r := &clientaddr.Resolver{Hops: hops}
-	if hops == 0 {
+	proxies, err := clientaddr.ParseProxies(os.Getenv("TRUSTED_PROXIES"))
+	if err != nil {
+		log.Fatalf("[core] %v", err)
+	}
+	r := &clientaddr.Resolver{Hops: hops, Proxies: proxies}
+	switch {
+	case len(proxies) > 0:
+		log.Printf("[core] client address: CF-Connecting-IP, else %d hop(s) back in X-Forwarded-For, from %d trusted proxy range(s) only (TRUSTED_PROXIES); any other peer is its socket", hops, len(proxies))
+	case hops == 0:
 		log.Printf("[core] client address: the socket (TRUSTED_PROXY_HOPS=0 — nothing in front of Core)")
-	} else {
+	default:
 		log.Printf("[core] client address: %d proxy hop(s) back in X-Forwarded-For (TRUSTED_PROXY_HOPS)", hops)
 	}
 	path := os.Getenv("ASN_DB_PATH")

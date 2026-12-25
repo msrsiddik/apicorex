@@ -1,0 +1,52 @@
+# Cloudflare Tunnel in front of Core, on Core's own network.
+#
+#   docker compose -f docker-compose.yml -f docker-compose.tunnel.yml up -d
+#
+# Why a container and not cloudflared on the host: a host process reaches Core
+# through the published port, and every connection to that port arrives from
+# the docker gateway — the tunnel's, a tester's on the host, anyone's on the
+# LAN alike. Core cannot tell the tunnel from them, so it cannot know whose
+# CF-Connecting-IP to believe, and every caller looks like one address (one
+# per-address OTP allowance for the whole country). Here cloudflared has a
+# fixed address on a network of its own with Core, and Core reads the caller
+# from that address only (TRUSTED_PROXIES).
+#
+# On the Cloudflare side, point the tunnel's public hostnames at
+# http://core:9999 (the service name, not localhost). The token comes from the
+# environment (an env file outside git, or the deploy's secret store) — never
+# from this file.
+#
+# Close the published port to the outside once the tunnel carries the
+# traffic (host firewall; see CORE_BIND in docker-compose.yml): a request that
+# skips the tunnel is its socket's address, so it cannot pretend, but it also
+# skips Cloudflare.
+services:
+  cloudflared:
+    # Pin a release (or a digest) in production rather than following latest.
+    image: ${CLOUDFLARED_IMAGE:-cloudflare/cloudflared:latest}
+    command: tunnel --no-autoupdate run
+    environment:
+      TUNNEL_TOKEN: ${TUNNEL_TOKEN:?set TUNNEL_TOKEN (the tunnel token, from outside git)}
+    networks:
+      edge:
+        ipv4_address: ${CLOUDFLARED_ADDR:-172.31.250.10}
+    depends_on:
+      - core
+    restart: unless-stopped
+
+  core:
+    environment:
+      # The tunnel's address and nothing else. Its CF-Connecting-IP is the
+      # caller (Cloudflare's edge replaces any the caller sent); from any
+      # other peer the header is ignored.
+      TRUSTED_PROXIES: ${TRUSTED_PROXIES:-172.31.250.10}
+      TRUSTED_PROXY_HOPS: ${TRUSTED_PROXY_HOPS:-1}
+    networks:
+      - default
+      - edge
+
+networks:
+  edge:
+    ipam:
+      config:
+        - subnet: ${EDGE_SUBNET:-172.31.250.0/28}

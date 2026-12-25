@@ -200,7 +200,7 @@ func (g *Guard) Middleware(hasCredential func(*gin.Context) bool, exempt func(pa
 		if a.Unattributed {
 			g.unattributed.Add(1)
 			if g.warned.CompareAndSwap(false, true) {
-				log.Printf("[floodguard] ALERT: requests arrive through a proxy at %s but TRUSTED_PROXY_HOPS is 0 — every caller looks like that one address, so anonymous requests are NOT limited per address until it is set", a.IP)
+				log.Printf("[floodguard] ALERT: requests arrive through a proxy at %s that Core does not read (TRUSTED_PROXIES / TRUSTED_PROXY_HOPS) — every caller looks like that one address, so anonymous requests are NOT limited per address until it is set", a.IP)
 			}
 			c.Next()
 			return

@@ -85,6 +85,16 @@ services:
       # caller picks their own address. With a proxy, close the direct way
       # past it too (CORE_BIND / the host firewall).
       TRUSTED_PROXY_HOPS: ${TRUSTED_PROXY_HOPS:-0}
+      # The proxies allowed to name the caller: addresses or CIDRs on Core's
+      # own network, comma-separated. Set, Core takes CF-Connecting-IP (which
+      # Cloudflare's edge writes and cloudflared passes on) and
+      # X-Forwarded-For only from those peers; every other peer is its socket,
+      # whatever it sends. Behind Cloudflare use docker-compose.tunnel.yml,
+      # which runs cloudflared at a fixed address and sets this to it. Do not
+      # list the docker gateway (172.17/18.0.1): every connection to the
+      # published port arrives from it, so anyone who can reach that port
+      # could name any address.
+      TRUSTED_PROXIES: ${TRUSTED_PROXIES:-}
       # Which network (ASN) each address belongs to, for plugins that limit
       # per network (X-ApiCoreX-Client-ASN). An iptoasn.com ip2asn file in
       # ASN_DIR on the host (`make asn` fetches it; public domain); Core

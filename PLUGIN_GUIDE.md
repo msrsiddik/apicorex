@@ -519,7 +519,9 @@ chain yourself as above. Go plugins using `apicorex-plugin-go` get this from
 `plugin.ClientIP(c)`; every other plugin has to do it itself.
 
 **Simpler, where the signature is checked:** Core does that arithmetic itself
-(it is told the number of proxies in front of it, `TRUSTED_PROXY_HOPS`) and
+(it is told the number of proxies in front of it, `TRUSTED_PROXY_HOPS`, and
+which peers may name the caller, `TRUSTED_PROXIES` — Cloudflare's
+`CF-Connecting-IP` is read from those alone) and
 sends the result in two signed headers:
 
 | Header | Value |

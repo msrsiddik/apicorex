@@ -12,6 +12,17 @@
 // come through those proxies, and the socket is used instead — short is never
 // a reason to reach further left.
 //
+// # A proxy that names the caller (CF-Connecting-IP)
+//
+// Cloudflare's edge writes the caller's address in CF-Connecting-IP and
+// replaces any the caller sent; cloudflared passes it on. Core reads it only
+// from a peer it is told is that proxy (TRUSTED_PROXIES, addresses or CIDRs:
+// the cloudflared container, a Caddy on the same network). From any other
+// peer the header is the caller's own word and is ignored. With
+// TRUSTED_PROXIES set, X-Forwarded-For is read only from those peers too, and
+// a request from anywhere else is its socket — which closes the way round the
+// proxy as well: someone reaching Core directly cannot name an address.
+//
 // gin's own c.ClientIP() trusts every proxy and hands back the leftmost entry,
 // which the caller chooses; Core turns that off (see Engine) so it reports the
 // socket, and everything that counts or logs by address reads Of(c).
@@ -38,6 +49,10 @@ const (
 	HeaderIP  = "X-ApiCoreX-Client-IP"
 	HeaderASN = "X-ApiCoreX-Client-ASN"
 
+	// HeaderConnectingIP is where Cloudflare's edge names the caller. Read
+	// only from a peer in Resolver.Proxies.
+	HeaderConnectingIP = "CF-Connecting-IP"
+
 	ctxKey = "apicorex.client_addr"
 )
 
@@ -46,25 +61,39 @@ type Addr struct {
 	IP      string // canonical form; "" if nothing parsed
 	ASN     uint32 // 0 when unknown or not routed
 	ASNName string
-	// Unattributed: Core is told nothing stands in front of it
-	// (TRUSTED_PROXY_HOPS=0), yet the request came from a private or
-	// loopback address carrying X-Forwarded-For — a proxy Core was not told
-	// about. IP is then the proxy's, shared by everyone behind it, so nothing
-	// should count against it as if it were one caller.
+	// Unattributed: the request came from a private or loopback address
+	// carrying X-Forwarded-For or CF-Connecting-IP, from a proxy Core was not
+	// told about (TRUSTED_PROXY_HOPS=0 and no TRUSTED_PROXIES, or a peer
+	// outside TRUSTED_PROXIES). IP is then the proxy's, shared by everyone
+	// behind it, so nothing should count against it as if it were one caller.
 	Unattributed bool
 }
 
 // Resolver reads callers. Hops is the number of proxies in front of Core;
-// ASNs may be nil (no ASN data).
+// ASNs may be nil (no ASN data). Proxies, when set, are the only peers whose
+// CF-Connecting-IP or X-Forwarded-For is read; empty keeps the old rule (any
+// peer's X-Forwarded-For, Hops places from the right; CF-Connecting-IP never).
 type Resolver struct {
-	Hops int
-	ASNs *Table
+	Hops    int
+	ASNs    *Table
+	Proxies []*net.IPNet
 }
 
 // IP is the caller's address for r.
 func (r *Resolver) IP(req *http.Request) string {
 	peer := peerIP(req)
-	if r == nil || r.Hops <= 0 {
+	if r == nil {
+		return peer
+	}
+	if len(r.Proxies) > 0 {
+		if !r.trusted(peer) {
+			return peer
+		}
+		if ip := connectingIP(req); ip != "" {
+			return ip
+		}
+	}
+	if r.Hops <= 0 {
 		return peer
 	}
 	chain := forwardedChain(req)
@@ -80,7 +109,7 @@ func (r *Resolver) IP(req *http.Request) string {
 func (r *Resolver) Resolve() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		a := Addr{IP: r.IP(c.Request)}
-		if (r == nil || r.Hops <= 0) && len(c.Request.Header.Values("X-Forwarded-For")) > 0 && privateIP(a.IP) {
+		if r.unattributed(c.Request, a.IP) {
 			a.Unattributed = true
 		}
 		if r != nil && r.ASNs != nil {
@@ -89,6 +118,47 @@ func (r *Resolver) Resolve() gin.HandlerFunc {
 		c.Set(ctxKey, a)
 		c.Next()
 	}
+}
+
+// unattributed: the address is a private peer's that carried a header naming
+// someone else, which Core was not set up to read from it.
+func (r *Resolver) unattributed(req *http.Request, ip string) bool {
+	named := len(req.Header.Values("X-Forwarded-For")) > 0 || len(req.Header.Values(HeaderConnectingIP)) > 0
+	if !named || ip != peerIP(req) || !privateIP(ip) {
+		return false
+	}
+	switch {
+	case r == nil:
+		return true
+	case len(r.Proxies) > 0:
+		return !r.trusted(ip)
+	default:
+		return r.Hops <= 0
+	}
+}
+
+// trusted: peer is one of the proxies allowed to name the caller.
+func (r *Resolver) trusted(peer string) bool {
+	ip := net.ParseIP(peer)
+	if ip == nil {
+		return false
+	}
+	for _, n := range r.Proxies {
+		if n.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+// connectingIP is CF-Connecting-IP when it is exactly one address. Two of
+// them, or one that does not parse, is not something the edge wrote.
+func connectingIP(req *http.Request) string {
+	v := req.Header.Values(HeaderConnectingIP)
+	if len(v) != 1 {
+		return ""
+	}
+	return canonical(v[0])
 }
 
 // PassHeaders sets the headers the plugin receives, under Core's signature.
@@ -142,6 +212,53 @@ func ParseHops(s string) (int, error) {
 		return 0, &hopsError{s}
 	}
 	return n, nil
+}
+
+// ParseProxies reads TRUSTED_PROXIES: comma-separated addresses or CIDRs of
+// the proxies allowed to name the caller. Empty is none. Anything that does
+// not parse is an error, and so is a range wider than /8 (IPv4) or /32 (IPv6),
+// or a public address: trusting a stranger's header is the hole this closes.
+func ParseProxies(s string) ([]*net.IPNet, error) {
+	var out []*net.IPNet
+	for _, part := range strings.Split(s, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		var n *net.IPNet
+		if strings.Contains(part, "/") {
+			_, cidr, err := net.ParseCIDR(part)
+			if err != nil {
+				return nil, &proxiesError{part, "not an address or CIDR"}
+			}
+			n = cidr
+		} else {
+			ip := net.ParseIP(part)
+			if ip == nil {
+				return nil, &proxiesError{part, "not an address or CIDR"}
+			}
+			bits := 128
+			if v4 := ip.To4(); v4 != nil {
+				ip, bits = v4, 32
+			}
+			n = &net.IPNet{IP: ip, Mask: net.CIDRMask(bits, bits)}
+		}
+		ones, bits := n.Mask.Size()
+		if (bits == 32 && ones < 8) || (bits == 128 && ones < 32) {
+			return nil, &proxiesError{part, "too wide a range"}
+		}
+		if !privateIP(n.IP.String()) {
+			return nil, &proxiesError{part, "not a private or loopback address (the proxy must be on Core's own network)"}
+		}
+		out = append(out, n)
+	}
+	return out, nil
+}
+
+type proxiesError struct{ v, why string }
+
+func (e *proxiesError) Error() string {
+	return "TRUSTED_PROXIES: " + strconv.Quote(e.v) + ": " + e.why
 }
 
 type hopsError struct{ v string }
