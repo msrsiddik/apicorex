@@ -23,7 +23,6 @@ import (
 	"math"
 	"net/http"
 	"sort"
-	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -31,6 +30,8 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"github.com/msrsiddik/apicorex/internal/clientaddr"
+	"github.com/msrsiddik/apicorex/internal/refusal"
+	"github.com/msrsiddik/apicorex/internal/secheaders"
 )
 
 // Settings are the guard's numbers, editable from the dashboard.
@@ -217,8 +218,9 @@ func (g *Guard) Middleware(hasCredential func(*gin.Context) bool, exempt func(pa
 		}
 		g.mu.Unlock()
 		if w > 0 {
-			c.Header("Retry-After", strconv.Itoa(int(math.Ceil(w.Seconds()))))
-			c.AbortWithStatusJSON(429, gin.H{"error": "too many requests from this address: slow down", "code": "rate_limited"})
+			c.Abort()
+			refusal.Write(c.Writer, c.Request, secheaders.Nonce(c), http.StatusTooManyRequests, w,
+				gin.H{"error": "too many requests from this address: slow down", "code": "rate_limited"}, refusal.TooMany)
 			return
 		}
 		c.Next()

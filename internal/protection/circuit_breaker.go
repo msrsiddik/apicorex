@@ -97,6 +97,18 @@ func (cb *CircuitBreaker) Allow(pluginID string) error {
 	}
 }
 
+// RetryIn is how long until an open breaker lets a request through: at least
+// a second, or 0 when it is not open.
+func (cb *CircuitBreaker) RetryIn(pluginID string) time.Duration {
+	cb.mu.Lock()
+	defer cb.mu.Unlock()
+	if cb.states[pluginID] != stateOpen {
+		return 0
+	}
+	_, reset := cb.limits(pluginID)
+	return max(time.Second, time.Until(cb.lastFailure[pluginID].Add(reset)))
+}
+
 // RecordSuccess resets the failure count and closes the breaker.
 func (cb *CircuitBreaker) RecordSuccess(pluginID string) {
 	cb.mu.Lock()

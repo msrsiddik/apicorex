@@ -79,3 +79,18 @@ func TestCircuitBreaker_PerPluginIsolation(t *testing.T) {
 		t.Fatalf("p2 should be unaffected, got %v", err)
 	}
 }
+
+func TestCircuitBreaker_RetryIn(t *testing.T) {
+	cb := NewCircuitBreaker(1, time.Minute)
+	if w := cb.RetryIn("p1"); w != 0 {
+		t.Errorf("closed: %v", w)
+	}
+	cb.RecordFailure("p1")
+	if w := cb.RetryIn("p1"); w < 59*time.Second || w > time.Minute {
+		t.Errorf("open: %v", w)
+	}
+	cb.Configure("p1", 1, time.Millisecond) // the plugin's own reset counts
+	if w := cb.RetryIn("p1"); w != time.Second {
+		t.Errorf("about to let one through: %v", w)
+	}
+}

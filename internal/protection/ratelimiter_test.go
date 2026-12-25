@@ -67,3 +67,21 @@ func TestRateLimiter_EvictIdle(t *testing.T) {
 		t.Error("evicted key should get a fresh burst on its next request")
 	}
 }
+
+func TestRateLimiter_Wait(t *testing.T) {
+	for _, c := range []struct {
+		rate     float64
+		min, max time.Duration
+	}{
+		{0.1, 9900 * time.Millisecond, 10 * time.Second},
+		{100, time.Second, time.Second}, // never less than a second
+		{0, 0, 0},                       // nothing refills: not known
+	} {
+		rl := NewRateLimiter(c.rate, 1)
+		rl.Allow("p1")
+		rl.Allow("p1")
+		if w := rl.Wait("p1"); w < c.min || w > c.max {
+			t.Errorf("rate %v: wait %v", c.rate, w)
+		}
+	}
+}

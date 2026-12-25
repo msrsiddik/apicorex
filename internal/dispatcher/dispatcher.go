@@ -14,7 +14,6 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -27,6 +26,7 @@ import (
 	"github.com/msrsiddik/apicorex/internal/manifest"
 	"github.com/msrsiddik/apicorex/internal/middleware"
 	"github.com/msrsiddik/apicorex/internal/protection"
+	"github.com/msrsiddik/apicorex/internal/refusal"
 	"github.com/msrsiddik/apicorex/internal/registry"
 	"github.com/msrsiddik/apicorex/internal/secheaders"
 	"github.com/msrsiddik/apicorex/internal/tracing"
@@ -52,9 +52,10 @@ type routeEntry struct {
 // limiter, and shares a circuit breaker and bulkhead across all plugins. A
 // Dispatcher is safe for concurrent use.
 type Dispatcher struct {
-	reg *registry.Registry
-	cb  *protection.CircuitBreaker
-	bh  *protection.Bulkhead
+	wait time.Duration // in line for room at a plugin; bulkheadWait but in tests
+	reg  *registry.Registry
+	cb   *protection.CircuitBreaker
+	bh   *protection.Bulkhead
 
 	transport *http.Transport
 
@@ -115,6 +116,7 @@ func New(reg *registry.Registry, cb *protection.CircuitBreaker, bh *protection.B
 		tenantRL:  make(map[string]*protection.RateLimiter),
 		instances: make(map[string]instance),
 		limits:    configSource(cfg),
+		wait:      bulkheadWait,
 		transport: &http.Transport{
 			Proxy:                 http.ProxyFromEnvironment,
 			MaxIdleConns:          100,
@@ -151,14 +153,15 @@ func (d *Dispatcher) ProxyFor(target *url.URL) *httputil.ReverseProxy {
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			if errors.Is(context.Cause(r.Context()), errUpstreamTimeout) {
 				log.Printf("[proxy] %s %s: %v", r.Method, r.URL.Path, errUpstreamTimeout)
-				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(http.StatusGatewayTimeout)
-				_, _ = w.Write([]byte(`{"error":"plugin did not answer in time"}`))
+				refusal.Write(w, r, nonceOf(w), http.StatusGatewayTimeout, 0, gin.H{"error": "plugin did not answer in time"}, refusal.Slow)
 				return
 			}
 			log.Printf("[proxy] error proxying %s %s: %v", r.Method, r.URL.Path, err)
-			w.WriteHeader(http.StatusBadGateway)
-			_, _ = w.Write([]byte(`{"error":"plugin unavailable"}`))
+			why := refusal.Broken
+			if op := (*net.OpError)(nil); errors.As(err, &op) && op.Op == "dial" {
+				why = refusal.Down // never connected, so nothing was sent
+			}
+			refusal.Write(w, r, nonceOf(w), http.StatusBadGateway, 0, gin.H{"error": "plugin unavailable"}, why)
 		},
 	}
 	return proxy
@@ -524,7 +527,7 @@ func (d *Dispatcher) Dispatch(c *gin.Context) {
 	pluginEntry, ok := d.reg.Get(entry.pluginID)
 	if !ok || !pluginEntry.Alive {
 		protection.RequestsRejected.WithLabelValues(plugin, "unavailable").Inc()
-		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "plugin unavailable"})
+		refuse(c, http.StatusServiceUnavailable, 0, gin.H{"error": "plugin unavailable"}, refusal.Down)
 		return
 	}
 
@@ -539,12 +542,11 @@ func (d *Dispatcher) Dispatch(c *gin.Context) {
 		protection.RequestsRejected.WithLabelValues(plugin, "maintenance").Inc()
 		// Retry-After in seconds, from the window's own expiry, so a client
 		// backs off for as long as this will actually last rather than guessing.
-		c.Header("Retry-After", strconv.Itoa(int(time.Until(w.Until).Seconds())+1))
-		c.JSON(http.StatusServiceUnavailable, gin.H{
+		refuse(c, http.StatusServiceUnavailable, atLeastOne(time.Until(w.Until)), gin.H{
 			"error":  "plugin under maintenance",
 			"reason": w.Reason,
 			"until":  w.Until.UTC().Format(time.RFC3339),
-		})
+		}, refusal.Down)
 		return
 	}
 
@@ -559,7 +561,8 @@ func (d *Dispatcher) Dispatch(c *gin.Context) {
 	d.mu.RUnlock()
 	if rl != nil && !rl.Allow(entry.pluginID) {
 		protection.RequestsRejected.WithLabelValues(plugin, "rate_limit").Inc()
-		c.JSON(http.StatusTooManyRequests, gin.H{"error": "rate limit exceeded"})
+		// The budget is everybody's, not this caller's: a crowd, to a person.
+		refuse(c, http.StatusTooManyRequests, rl.Wait(entry.pluginID), gin.H{"error": "rate limit exceeded"}, refusal.Crowded)
 		return
 	}
 	// Public routes carry no verified tenant identity — there's nothing to
@@ -568,16 +571,17 @@ func (d *Dispatcher) Dispatch(c *gin.Context) {
 		if id := middleware.IdentityFrom(c); id != nil && id.TenantID != "" {
 			if !trl.Allow(entry.pluginID + ":" + id.TenantID) {
 				protection.RequestsRejected.WithLabelValues(plugin, "tenant_rate_limit").Inc()
-				c.JSON(http.StatusTooManyRequests, gin.H{"error": "rate limit exceeded for this shop"})
+				refuse(c, http.StatusTooManyRequests, trl.Wait(entry.pluginID+":"+id.TenantID), gin.H{"error": "rate limit exceeded for this shop"}, refusal.Crowded)
 				return
 			}
 		}
 	}
 
-	// Layer 3: bulkhead
-	if err := d.bh.Acquire(entry.pluginID); err != nil {
+	// Layer 3: bulkhead. A moment in line first: most bursts are over in
+	// milliseconds, and a refusal costs the caller seconds.
+	if err := d.bh.AcquireWithin(c.Request.Context(), entry.pluginID, d.wait); err != nil {
 		protection.RequestsRejected.WithLabelValues(plugin, "bulkhead").Inc()
-		refuseBusy(c)
+		refuse(c, http.StatusServiceUnavailable, busyRetryAfter, gin.H{"error": "plugin busy"}, refusal.Crowded)
 		return
 	}
 	defer d.bh.Release(entry.pluginID)
@@ -585,7 +589,7 @@ func (d *Dispatcher) Dispatch(c *gin.Context) {
 	// Layer 4: circuit breaker
 	if err := d.cb.Allow(entry.pluginID); err != nil {
 		protection.RequestsRejected.WithLabelValues(plugin, "circuit_breaker").Inc()
-		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "service temporarily unavailable"})
+		refuse(c, http.StatusServiceUnavailable, d.cb.RetryIn(entry.pluginID), gin.H{"error": "service temporarily unavailable"}, refusal.Down)
 		return
 	}
 
@@ -661,7 +665,7 @@ func (d *Dispatcher) Dispatch(c *gin.Context) {
 	// for as long as the conversation does.
 	req, deadline := withHeaderDeadline(req, requestTimeout)
 	defer deadline.done()
-	rec := &statusRecorder{ResponseWriter: c.Writer, status: http.StatusOK, onHeader: deadline.stop}
+	rec := &statusRecorder{ResponseWriter: c.Writer, status: http.StatusOK, onHeader: deadline.stop, nonce: secheaders.Nonce(c)}
 	secheaders.ForPlugin(c.Writer.Header())
 	pluginEntry.Proxy.ServeHTTP(rec, req)
 	span.SetAttributes(attribute.Int("http.status_code", rec.status))
@@ -691,6 +695,9 @@ type statusRecorder struct {
 	// onHeader runs when the response headers go out: the plugin has started
 	// answering, and its request timeout no longer applies.
 	onHeader func()
+	// nonce is the response's CSP nonce, for the page ProxyFor's error handler
+	// writes when the plugin gave no answer.
+	nonce string
 }
 
 func (r *statusRecorder) WriteHeader(code int) {

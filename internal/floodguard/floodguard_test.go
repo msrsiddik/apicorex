@@ -70,6 +70,15 @@ func TestAnonymousBurstThenRefusedThenRefills(t *testing.T) {
 	if w.Code != http.StatusTooManyRequests || w.Header().Get("Retry-After") == "" || !strings.Contains(w.Body.String(), "rate_limited") {
 		t.Fatalf("6th: %d %q %s", w.Code, w.Header().Get("Retry-After"), w.Body)
 	}
+	// A person in a browser is told in a page, not shown the JSON.
+	r := httptest.NewRequest(http.MethodGet, "/school/", nil)
+	r.RemoteAddr = "198.51.100.1:1234"
+	r.Header.Set("Accept", "text/html,*/*;q=0.8")
+	p := httptest.NewRecorder()
+	e.ServeHTTP(p, r)
+	if p.Code != http.StatusTooManyRequests || p.Header().Get("Retry-After") != w.Header().Get("Retry-After") || !strings.Contains(p.Body.String(), "অনেকবার চেষ্টা হয়েছে") {
+		t.Errorf("in a browser: %d %v %s", p.Code, p.Header(), p.Body)
+	}
 	// Another address is untouched.
 	if w := hit(e, "198.51.100.2", "/school/", ""); w.Code != http.StatusOK {
 		t.Errorf("other address: %d", w.Code)
@@ -84,7 +93,7 @@ func TestAnonymousBurstThenRefusedThenRefills(t *testing.T) {
 		t.Errorf("refill gave more than the rate: %d", w.Code)
 	}
 	rs, _ := g.Refusals()
-	if len(rs) != 1 || rs[0].IP != "198.51.100.1" || rs[0].Kind != "requests" || rs[0].Count != 2 {
+	if len(rs) != 1 || rs[0].IP != "198.51.100.1" || rs[0].Kind != "requests" || rs[0].Count != 3 {
 		t.Errorf("refusals %+v", rs)
 	}
 }

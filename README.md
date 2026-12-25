@@ -182,6 +182,14 @@ every plugin, then Core's environment — `RATE_PER_SEC`, `BULKHEAD_MAX`,
 dashboard. A save applies to the next request, with no restart; requests
 already in flight keep their bulkhead slot.
 
+A request that finds a plugin's bulkhead full waits in line, in order, for up
+to 2 seconds before it is refused. The line is as long as the bulkhead limit;
+past that the refusal is immediate. When Core turns a request away itself (no
+room, rate or address limit, breaker open, plugin or Identity down,
+maintenance, timeout) an API client gets JSON, and a browser that accepts
+`text/html` a small page in Bangla (`internal/refusal`), with `Retry-After`
+where the wait is known.
+
 `CONFIG_FILE`'s per-plugin entries are copied into the store at startup for a
 plugin that has never had limits there. Once a plugin has, the file no longer
 decides it, and Core logs a warning when the two differ. The per-tenant rate

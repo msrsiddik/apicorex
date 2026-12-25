@@ -24,6 +24,7 @@ import (
 type stack struct {
 	engine *gin.Engine
 	d      *Dispatcher
+	srv    *httptest.Server // the plugin
 }
 
 // newStack registers one plugin, "slow", whose config overrides every limit,
@@ -46,7 +47,8 @@ func newStack(t *testing.T, backend http.Handler, limits config.Limits) *stack {
 	d.AddRoutes("slow-1", "slow", "internal", routes)
 	e := gin.New()
 	e.NoRoute(d.Dispatch)
-	return &stack{engine: e, d: d}
+	d.wait = time.Millisecond // a full plugin is refused almost at once
+	return &stack{engine: e, d: d, srv: srv}
 }
 
 func (s *stack) get(path string) *httptest.ResponseRecorder {

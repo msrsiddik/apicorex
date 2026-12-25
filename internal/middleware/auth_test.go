@@ -185,6 +185,12 @@ func TestAuth_ErrorMapping(t *testing.T) {
 	rDown, _ := authTestRig(t, "http://127.0.0.1:1") // nothing listens here
 	if w := doAuth(rDown, map[string]string{"Authorization": "Bearer zdt_good"}); w.Code != http.StatusServiceUnavailable {
 		t.Errorf("identity down = %d, want 503", w.Code)
+	} else if !strings.Contains(w.Body.String(), `{"error":"auth unavailable"}`) {
+		t.Errorf("identity down: %s", w.Body)
+	}
+	if w := doAuth(rDown, map[string]string{"Authorization": "Bearer zdt_good", "Accept": "text/html"}); w.Code != http.StatusServiceUnavailable ||
+		!strings.Contains(w.Body.String(), "সার্ভার সাময়িকভাবে বন্ধ") || strings.Contains(w.Body.String(), "auth unavailable") {
+		t.Errorf("identity down, in a browser = %d %s", w.Code, w.Body)
 	}
 }
 

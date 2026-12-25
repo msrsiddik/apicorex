@@ -6,11 +6,36 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/msrsiddik/apicorex/internal/config"
 	"github.com/msrsiddik/apicorex/internal/secheaders"
 )
+
+// A request that finds the plugin full waits in line, and goes in when
+// another ends.
+func TestDispatch_BusyForAMoment(t *testing.T) {
+	started, release := make(chan struct{}, 2), make(chan struct{})
+	s := newStack(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		started <- struct{}{}
+		<-release
+	}), config.Limits{BulkheadMax: 1})
+	s.d.wait = bulkheadWait
+	codes := make(chan int, 2)
+	for range 2 {
+		go func() { codes <- s.get("/slow/x").Code }()
+	}
+	<-started
+	time.Sleep(50 * time.Millisecond)
+	if len(started) != 0 {
+		t.Error("two at once at a plugin with room for one")
+	}
+	close(release)
+	if a, b := <-codes, <-codes; a != http.StatusOK || b != http.StatusOK {
+		t.Errorf("%d and %d", a, b)
+	}
+}
 
 // With no room left at the plugin, a person gets a page that says so and a
 // way to try again; an API client gets the JSON it always got. Neither

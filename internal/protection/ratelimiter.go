@@ -49,6 +49,17 @@ func (r *RateLimiter) Allow(key string) bool {
 	return false
 }
 
+// Wait is how long until key has a token again, without consuming one: at
+// least a second, or 0 when it is not known (nothing refills).
+func (r *RateLimiter) Wait(key string) time.Duration {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.rate <= 0 {
+		return 0
+	}
+	return max(time.Second, time.Duration((1-r.tokens[key])/r.rate*float64(time.Second)))
+}
+
 func min(a, b float64) float64 {
 	if a < b {
 		return a

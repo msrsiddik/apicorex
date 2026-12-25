@@ -10,6 +10,8 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/msrsiddik/apicorex/internal/auth"
 	"github.com/msrsiddik/apicorex/internal/dpop"
+	"github.com/msrsiddik/apicorex/internal/refusal"
+	"github.com/msrsiddik/apicorex/internal/secheaders"
 )
 
 // Accounts — students and guardians, Identity's accounts — present an access
@@ -121,6 +123,13 @@ func resolveAccount(c *gin.Context, introspector *auth.Introspector, token strin
 	return id, nil
 }
 
+// authUnavailable answers when Identity cannot say whose session this is.
+func authUnavailable(c *gin.Context) {
+	c.Abort()
+	refusal.Write(c.Writer, c.Request, secheaders.Nonce(c), http.StatusServiceUnavailable, 0,
+		gin.H{"error": "auth unavailable"}, refusal.Down)
+}
+
 // rejectAccount answers a refused account request the way RFC 9449 asks.
 func rejectAccount(c *gin.Context, err error) {
 	switch {
@@ -131,7 +140,7 @@ func rejectAccount(c *gin.Context, err error) {
 		c.Header("WWW-Authenticate", `DPoP error="invalid_token", algs="ES256"`)
 		c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "invalid token", "code": "invalid_token"})
 	default:
-		c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{"error": "auth unavailable"})
+		authUnavailable(c)
 	}
 }
 

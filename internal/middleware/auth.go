@@ -168,7 +168,7 @@ func AuthWithLogin(introspector *auth.Introspector, loginURL string) gin.Handler
 			rejectUnauthenticated(c, loginURL, "invalid token")
 			return
 		case err != nil:
-			c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{"error": "auth unavailable"})
+			authUnavailable(c)
 			return
 		}
 		c.Set(identityKey, id)
