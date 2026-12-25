@@ -228,13 +228,22 @@ func (i *Introspector) ResolvePlatform(ctx context.Context, rawToken string) (*I
 // session. A 401 for Core itself (a wrong plugin key, a signature its clock
 // rejects) says nothing about the caller, who would otherwise be signed out
 // for a mistake in the setup.
-func refusedAs(body io.Reader) error {
+func refusedAs(body io.Reader, tokenHash string) error {
 	var out struct {
-		Error string `json:"error"`
+		Error    string `json:"error"`
+		Code     string `json:"code"`
+		ClosedAt string `json:"closed_at"`
+		RenewURL string `json:"renew_url"`
+		UserID   string `json:"user_id"`
+		CnfJKT   string `json:"cnf_jkt"`
 	}
 	_ = json.NewDecoder(io.LimitReader(body, 4096)).Decode(&out)
 	switch out.Error {
 	case ErrInvalidToken.Error():
+		if out.Code == CodePlaceClosed {
+			return &PlaceClosedError{ClosedAt: out.ClosedAt, RenewURL: out.RenewURL, CnfJKT: out.CnfJKT,
+				userID: out.UserID, tokenHash: tokenHash}
+		}
 		return ErrInvalidToken
 	case ErrMembershipRevoked.Error():
 		return ErrMembershipRevoked
@@ -271,7 +280,7 @@ func (i *Introspector) fetchPlatform(ctx context.Context, rawToken string) (*Ide
 		}
 		return &id, nil
 	case http.StatusUnauthorized:
-		return nil, refusedAs(resp.Body)
+		return nil, refusedAs(resp.Body, "")
 	default:
 		return nil, ErrUnavailable
 	}
@@ -306,7 +315,7 @@ func (i *Introspector) fetch(ctx context.Context, tokenHash, actingUserID string
 		id.TokenHash = tokenHash
 		return &id, nil
 	case http.StatusUnauthorized:
-		return nil, refusedAs(resp.Body)
+		return nil, refusedAs(resp.Body, tokenHash)
 	default:
 		return nil, ErrUnavailable
 	}

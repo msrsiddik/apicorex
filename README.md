@@ -198,7 +198,11 @@ path it does not know is answered so for a minute, while the plugins register.
 Removing a plugin on the dashboard drops its routes at once.
 
 A 401 from Core has a `code`. `invalid_token` and `membership_revoked` are
-Identity's word that the session is over. `not_signed_in` and `unknown_token`
+Identity's word that the session is over. `place_closed` is its word that the
+token is good but its place is closed for an unpaid plan, with `closed_at` and,
+for someone who may see to the plan, `renew_url`, each when known; the same
+token works again within half a minute of the payment, and until then opens
+only the two sign-out calls. `not_signed_in` and `unknown_token`
 say only that Core was given no token, or none it knows. When Identity cannot
 be asked, or refuses Core's own call, the answer is 503. That holds on a public
 route too, for a request that carries a session: a panel that shares its

@@ -160,7 +160,17 @@ func AuthWithLogin(introspector *auth.Introspector, loginURL string) gin.Handler
 			// A device-bound token without its proof — a copy off the phone.
 			err = auth.ErrInvalidToken
 		}
+		closed := auth.PlaceClosed(err)
+		if closed != nil && closed.CnfJKT != "" {
+			closed, err = nil, auth.ErrInvalidToken // the same copy
+		}
+		if closed != nil && signsOut(c.Request) {
+			id, err = closed.SignOutIdentity(), nil
+		}
 		switch {
+		case err != nil && closed != nil:
+			rejectBrowserOr(c, loginURL, placeClosedBody(closed))
+			return
 		case errors.Is(err, auth.ErrMembershipRevoked):
 			rejectUnauthenticated(c, loginURL, "membership revoked", codeMembershipRevoked)
 			return
@@ -340,7 +350,9 @@ func IdentityFrom(c *gin.Context) *auth.Identity {
 
 // The codes of a 401. The first two say the session is over, because
 // Identity said so: an app signs that person out. The other two say only that
-// Core was given nothing it knows, which is not proof of an end.
+// Core was given nothing it knows, which is not proof of an end. There is a
+// fifth, auth.CodePlaceClosed: the place is closed for an unpaid plan, and the
+// session works again once it is paid.
 const (
 	codeInvalidToken      = "invalid_token"
 	codeMembershipRevoked = "membership_revoked"
@@ -356,6 +368,31 @@ const (
 // handed a redirect to an HTML page has been answered honestly, and guessing
 // from user agents or cookies would be a rule nobody could predict.
 func rejectUnauthenticated(c *gin.Context, loginURL, reason, code string) {
+	rejectBrowserOr(c, loginURL, gin.H{"error": reason, "code": code})
+}
+
+// placeClosedBody is the 401 at a closed place: what Identity said, without
+// the parts meant for Core.
+func placeClosedBody(e *auth.PlaceClosedError) gin.H {
+	body := gin.H{"error": e.Error(), "code": auth.CodePlaceClosed}
+	if e.ClosedAt != "" {
+		body["closed_at"] = e.ClosedAt
+	}
+	if e.RenewURL != "" {
+		body["renew_url"] = e.RenewURL
+	}
+	return body
+}
+
+// signsOut reports whether the request is one of Identity's sign-out calls,
+// which a closed place's people may still make.
+func signsOut(r *http.Request) bool {
+	return r.Method == http.MethodPost &&
+		(strings.HasSuffix(r.URL.Path, signOutSuffix) || strings.HasSuffix(r.URL.Path, signOutEverywhereSuffix))
+}
+
+// rejectBrowserOr sends a browser to the login, and anything else body.
+func rejectBrowserOr(c *gin.Context, loginURL string, body gin.H) {
 	// An htmx request is a page asking for a piece of itself — a list search, a
 	// swapped panel. A 303 to the login is followed by the browser and the login
 	// page lands in the fragment's target; and `next` would be the fragment's
@@ -383,7 +420,7 @@ func rejectUnauthenticated(c *gin.Context, loginURL, reason, code string) {
 		c.Abort()
 		return
 	}
-	c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": reason, "code": code})
+	c.AbortWithStatusJSON(http.StatusUnauthorized, body)
 }
 
 // wantsHTML reports whether this looks like a person in a browser.

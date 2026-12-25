@@ -95,7 +95,11 @@ func resolveAccount(c *gin.Context, introspector *auth.Introspector, token strin
 		return nil, auth.ErrInvalidToken
 	}
 	id, err := introspector.Resolve(c.Request.Context(), auth.HashToken(token), "")
-	if err != nil {
+	closed := auth.PlaceClosed(err)
+	if closed != nil {
+		// Its holder proves the key like any other before being told.
+		id = closed.SignOutIdentity()
+	} else if err != nil {
 		return nil, err
 	}
 	if strings.HasPrefix(token, boundTokenPrefix) {
@@ -120,6 +124,9 @@ func resolveAccount(c *gin.Context, introspector *auth.Introspector, token strin
 	if err := accountProofs.Use(p); err != nil {
 		return nil, err
 	}
+	if closed != nil && !signsOut(c.Request) {
+		return nil, closed
+	}
 	return id, nil
 }
 
@@ -136,6 +143,9 @@ func rejectAccount(c *gin.Context, err error) {
 	case errors.Is(err, dpop.ErrProof), errors.Is(err, dpop.ErrReplay):
 		c.Header("WWW-Authenticate", `DPoP error="invalid_dpop_proof", algs="ES256"`)
 		c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": err.Error(), "code": "invalid_dpop_proof"})
+	case auth.PlaceClosed(err) != nil:
+		c.Header("WWW-Authenticate", `DPoP error="invalid_token", algs="ES256"`)
+		c.AbortWithStatusJSON(http.StatusUnauthorized, placeClosedBody(auth.PlaceClosed(err)))
 	case errors.Is(err, auth.ErrInvalidToken), errors.Is(err, auth.ErrMembershipRevoked):
 		c.Header("WWW-Authenticate", `DPoP error="invalid_token", algs="ES256"`)
 		c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "invalid token", "code": "invalid_token"})

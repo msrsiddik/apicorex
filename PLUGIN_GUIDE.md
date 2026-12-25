@@ -418,6 +418,11 @@ refuses the request (`401`, `WWW-Authenticate: DPoP error="invalid_dpop_proof"`
 or `error="invalid_token"`) unless the proof is by that key, for this request,
 fresh and not seen before. `Bearer zat_…` is refused.
 
+While a place is closed for an unpaid plan, its people's requests to routes
+that need a sign-in do not reach a plugin: Core answers `401 place_closed`
+itself. On a public route they are nobody. The one exception is a sign-out (`POST …/auth/logout` or `…/auth/logout-all`), which is
+sent on with the user and the token hash but no tenant, role or permission.
+
 An account reaches **only the routes whose manifest entry says
 `"accounts": true`** (and public ones). Every other route answers it
 `403 not_for_accounts` at the gateway — a staff route with no permission
