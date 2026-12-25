@@ -194,6 +194,46 @@ func TestAuth_ErrorMapping(t *testing.T) {
 	}
 }
 
+// The code of a 401 tells an app whether its session is over. Only Identity
+// can say that; Core being given nothing it knows is not the same.
+func TestAuth_RefusalCodes(t *testing.T) {
+	srv := newIdentityStub(t)
+	defer srv.Close()
+	r, _ := authTestRig(t, srv.URL)
+	for name, tc := range map[string]struct {
+		h    map[string]string
+		want string
+	}{
+		"nothing sent":   {nil, `{"code":"not_signed_in","error":"missing authorization header"}`},
+		"a portal token": {map[string]string{"Authorization": "Bearer szp_x"}, `{"code":"unknown_token","error":"invalid token"}`},
+		"revoked token":  {map[string]string{"Authorization": "Bearer zdt_wrong"}, `{"code":"invalid_token","error":"invalid token"}`},
+		"removed member": {map[string]string{"Authorization": "Bearer zdt_good", HeaderActingUser: "u_gone"}, `{"code":"membership_revoked","error":"membership revoked"}`},
+	} {
+		if w := doAuth(r, tc.h); w.Code != http.StatusUnauthorized || strings.TrimSpace(w.Body.String()) != tc.want {
+			t.Errorf("%s: %d %s, want %s", name, w.Code, w.Body, tc.want)
+		}
+	}
+}
+
+// Identity refusing Core's own call (a plugin key that no longer matches)
+// has said nothing about whoever is asking: nobody is signed out for it.
+func TestAuth_IdentityRefusingCoreIsNotASignOut(t *testing.T) {
+	srv := newIdentityStub(t)
+	defer srv.Close()
+	r := gin.New()
+	r.Use(Auth(auth.NewIntrospector(stubLookup{url: srv.URL}, "old-key")))
+	r.GET("/x", func(c *gin.Context) { c.Status(http.StatusOK) })
+	for _, tok := range []string{"zdt_good", "zps_console"} {
+		req := httptest.NewRequest(http.MethodGet, "/x", nil)
+		req.Header.Set("Authorization", "Bearer "+tok)
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		if w.Code != http.StatusServiceUnavailable {
+			t.Errorf("%s: %d %s, want 503", tok, w.Code, w.Body)
+		}
+	}
+}
+
 // Introspection results are cached: a second resolve for the same (token,
 // acting) pair within the TTL doesn't hit identity again.
 func TestAuth_CachesIntrospection(t *testing.T) {
@@ -207,6 +247,7 @@ func TestAuth_CachesIntrospection(t *testing.T) {
 		json.NewDecoder(r.Body).Decode(&in)
 		if in.TokenHash != goodHash {
 			w.WriteHeader(http.StatusUnauthorized)
+			w.Write([]byte(`{"error":"invalid token"}`)) //nolint:errcheck
 			return
 		}
 		json.NewEncoder(w).Encode(auth.Identity{TenantID: "t_1", UserID: "u_owner", UserType: "tenant_user"})

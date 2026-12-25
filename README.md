@@ -190,6 +190,18 @@ maintenance, timeout) an API client gets JSON, and a browser that accepts
 `text/html` a small page in Bangla (`internal/refusal`), with `Retry-After`
 where the wait is known.
 
+A plugin that stops (a deploy, a restart) is expected back: for 10 minutes, or
+until it registers again, its routes answer 503 with `Retry-After` and the code
+`updating`, before anyone's session is looked at. They must not answer 401,
+which an app takes for the end of its session. After Core's own start every
+path it does not know is answered so for a minute, while the plugins register.
+Removing a plugin on the dashboard drops its routes at once.
+
+A 401 from Core has a `code`. `invalid_token` and `membership_revoked` are
+Identity's word that the session is over. `not_signed_in` and `unknown_token`
+say only that Core was given no token, or none it knows. When Identity cannot
+be asked, or refuses Core's own call, the answer is 503.
+
 `CONFIG_FILE`'s per-plugin entries are copied into the store at startup for a
 plugin that has never had limits there. Once a plugin has, the file no longer
 decides it, and Core logs a warning when the two differ. The per-tenant rate

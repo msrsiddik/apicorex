@@ -63,6 +63,8 @@ func main() {
 
 	injector := openapi.NewInjector()
 	disp := dispatcher.New(reg, cb, bh, cfg)
+	// Plugins find out that Core restarted by a refused heartbeat, every 15 s.
+	disp.ExpectPlugins(time.Minute)
 	disp.SetLimitsSource(storeLimits(st, cfg))
 	sigHolder, sigInfo, sigPersisted := headerSigner(ctx0, st)
 	disp.SetHeaderSigner(sigHolder)

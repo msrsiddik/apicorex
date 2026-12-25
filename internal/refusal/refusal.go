@@ -29,6 +29,8 @@ var (
 	TooMany = Reason{title: "অনেকবার চেষ্টা হয়েছে", text: "একটু পরে আবার করুন।"}
 	// Down: the plugin, or what it needs, cannot be reached.
 	Down = Reason{title: "সার্ভার সাময়িকভাবে বন্ধ", text: "একটু পরে আবার চেষ্টা করুন।"}
+	// Updating: a new version is being put in place.
+	Updating = Reason{title: "সার্ভার আপডেট হচ্ছে", text: "এক মিনিট পরে আবার চেষ্টা করুন।"}
 	// Broken is Down after the request may have gone through.
 	Broken = Reason{title: Down.title, text: Down.text, unsure: true}
 	// Slow: the plugin took the request and did not answer in time.

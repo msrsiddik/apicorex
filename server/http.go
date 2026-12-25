@@ -241,6 +241,12 @@ func NewHTTP(
 			c.Next()
 			return
 		}
+		// Before auth: whoever asks for a plugin that is restarting is not
+		// told anything about their session.
+		if disp.Away(c.Request.Method, p) {
+			disp.RefuseAway(c)
+			return
+		}
 		if disp.IsPublic(c.Request.Method, p) {
 			optionalAuthMiddleware(c)
 			return

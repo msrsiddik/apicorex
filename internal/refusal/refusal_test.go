@@ -60,6 +60,7 @@ func TestWrite_Pages(t *testing.T) {
 		{Crowded, "এখন অনেক ভিড়", notSaved},
 		{TooMany, "অনেকবার চেষ্টা হয়েছে", notSaved},
 		{Down, "সার্ভার সাময়িকভাবে বন্ধ", notSaved},
+		{Updating, "সার্ভার আপডেট হচ্ছে", notSaved},
 		{Broken, "সার্ভার সাময়িকভাবে বন্ধ", notKnown},
 		{Slow, "সার্ভার সময়মতো উত্তর দেয়নি", notKnown},
 	} {

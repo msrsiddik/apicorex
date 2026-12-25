@@ -129,7 +129,7 @@ func AuthWithLogin(introspector *auth.Introspector, loginURL string) gin.Handler
 		}
 		tokenStr, console, ok := deviceToken(c)
 		if !ok {
-			rejectUnauthenticated(c, loginURL, "missing authorization header")
+			rejectUnauthenticated(c, loginURL, "missing authorization header", codeNotSignedIn)
 			return
 		}
 		if console && !ConsoleWriteOK(c) {
@@ -153,7 +153,7 @@ func AuthWithLogin(introspector *auth.Introspector, loginURL string) gin.Handler
 			// acting user — nobody PIN-switches into a console.
 			id, err = introspector.Resolve(c.Request.Context(), auth.HashToken(tokenStr), "")
 		default:
-			rejectUnauthenticated(c, loginURL, "invalid token")
+			rejectUnauthenticated(c, loginURL, "invalid token", codeUnknownToken)
 			return
 		}
 		if err == nil && id.CnfJKT != "" {
@@ -162,10 +162,10 @@ func AuthWithLogin(introspector *auth.Introspector, loginURL string) gin.Handler
 		}
 		switch {
 		case errors.Is(err, auth.ErrMembershipRevoked):
-			rejectUnauthenticated(c, loginURL, "membership revoked")
+			rejectUnauthenticated(c, loginURL, "membership revoked", codeMembershipRevoked)
 			return
 		case errors.Is(err, auth.ErrInvalidToken):
-			rejectUnauthenticated(c, loginURL, "invalid token")
+			rejectUnauthenticated(c, loginURL, "invalid token", codeInvalidToken)
 			return
 		case err != nil:
 			authUnavailable(c)
@@ -316,6 +316,16 @@ func IdentityFrom(c *gin.Context) *auth.Identity {
 	return id
 }
 
+// The codes of a 401. The first two say the session is over, because
+// Identity said so: an app signs that person out. The other two say only that
+// Core was given nothing it knows, which is not proof of an end.
+const (
+	codeInvalidToken      = "invalid_token"
+	codeMembershipRevoked = "membership_revoked"
+	codeNotSignedIn       = "not_signed_in"
+	codeUnknownToken      = "unknown_token"
+)
+
 // rejectUnauthenticated answers a signed-out request.
 //
 // A browser is sent to the login and back afterwards; anything else gets the
@@ -323,7 +333,7 @@ func IdentityFrom(c *gin.Context) *auth.Identity {
 // containing text/html and nothing more. A client that asks for HTML and is
 // handed a redirect to an HTML page has been answered honestly, and guessing
 // from user agents or cookies would be a rule nobody could predict.
-func rejectUnauthenticated(c *gin.Context, loginURL, reason string) {
+func rejectUnauthenticated(c *gin.Context, loginURL, reason, code string) {
 	// An htmx request is a page asking for a piece of itself — a list search, a
 	// swapped panel. A 303 to the login is followed by the browser and the login
 	// page lands in the fragment's target; and `next` would be the fragment's
@@ -351,7 +361,7 @@ func rejectUnauthenticated(c *gin.Context, loginURL, reason string) {
 		c.Abort()
 		return
 	}
-	c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": reason})
+	c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": reason, "code": code})
 }
 
 // wantsHTML reports whether this looks like a person in a browser.

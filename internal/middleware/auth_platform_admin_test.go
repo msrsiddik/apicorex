@@ -181,6 +181,7 @@ func newBothStub(t *testing.T) *httptest.Server {
 			json.NewEncoder(w).Encode(auth.Identity{UserID: "u_admin", UserType: "platform_admin"})
 		default:
 			w.WriteHeader(http.StatusUnauthorized)
+			w.Write([]byte(`{"error":"invalid token"}`)) //nolint:errcheck
 		}
 	}))
 }

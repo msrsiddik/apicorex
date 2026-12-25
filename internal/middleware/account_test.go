@@ -154,6 +154,7 @@ func TestBoundTenantToken(t *testing.T) {
 		case auth.HashToken(plain):
 		default:
 			w.WriteHeader(http.StatusUnauthorized)
+			w.Write([]byte(`{"error":"invalid token"}`)) //nolint:errcheck
 			return
 		}
 		json.NewEncoder(w).Encode(id) //nolint:errcheck

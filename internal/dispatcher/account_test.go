@@ -83,6 +83,7 @@ func TestDispatch_Accounts(t *testing.T) {
 				AccountID: "ac_1", AccountKind: "guardian", CnfJKT: dev.thumb})
 		default:
 			w.WriteHeader(http.StatusUnauthorized)
+			w.Write([]byte(`{"error":"invalid token"}`)) //nolint:errcheck
 		}
 	}))
 	defer identity.Close()

@@ -197,9 +197,9 @@ both out if you have no database.
   swap now, as above; a plugin that cannot swap its pool in place may restart
   instead. `restart` means finish in-flight requests and exit, so your
   process supervisor (`restart: unless-stopped` in Docker) starts you again.
-  **Do not deregister** on the way out: Core keeps your routes and answers
-  `503` with `Retry-After` until you register again, where deregistering
-  would turn the gap into `404`s. Report the outcome **before** exiting —
+  You need not deregister on the way out: Core keeps your routes either way
+  and answers `503` with `Retry-After` until you register again (after a
+  deregister for up to ten minutes). Report the outcome **before** exiting —
   that report is what opens the window:
 
 ```json

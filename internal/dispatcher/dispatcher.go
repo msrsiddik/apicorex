@@ -70,6 +70,10 @@ type Dispatcher struct {
 	// instances is every registered plugin instance by ID, with the limits it
 	// runs under, so a request reads its timeout without asking the store.
 	instances map[string]instance
+	// away is who left and is expected back, by its old ID (see away.go).
+	away        map[string]away
+	expectUntil time.Time
+	now         func() time.Time
 
 	// limits resolves a plugin's limits by name: from cfg until
 	// SetLimitsSource points it at the store.
@@ -115,6 +119,8 @@ func New(reg *registry.Registry, cb *protection.CircuitBreaker, bh *protection.B
 		pluginRL:  make(map[string]*protection.RateLimiter),
 		tenantRL:  make(map[string]*protection.RateLimiter),
 		instances: make(map[string]instance),
+		away:      make(map[string]away),
+		now:       time.Now,
 		limits:    configSource(cfg),
 		wait:      bulkheadWait,
 		transport: &http.Transport{
@@ -191,6 +197,7 @@ func (d *Dispatcher) AddRoutes(pluginID, pluginName, pluginType string, routes [
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.removeRoutes(pluginID)
+	d.returned(pluginName)
 	for _, r := range routes {
 		d.routes = append(d.routes, routeEntry{
 			pluginID:   pluginID,
@@ -362,12 +369,18 @@ func (d *Dispatcher) RunTenantLimiterSweep(ctx context.Context, interval, maxIdl
 	}
 }
 
-// RemoveRoutes drops all routes and the rate limiter for a plugin (called on
-// deregister).
+// RemoveRoutes drops all routes and the rate limiter for a plugin that is not
+// coming back. One that is only stopping leaves (Leave).
 func (d *Dispatcher) RemoveRoutes(pluginID string) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.removeRoutes(pluginID)
+	delete(d.away, pluginID)
+	d.dropState(pluginID)
+}
+
+// dropState forgets a plugin's limiters and limits; d.mu held.
+func (d *Dispatcher) dropState(pluginID string) {
 	delete(d.pluginRL, pluginID)
 	delete(d.tenantRL, pluginID)
 	delete(d.instances, pluginID)
@@ -390,13 +403,13 @@ func (d *Dispatcher) match(method, path string) *routeEntry {
 	defer d.mu.RUnlock()
 	for i := range d.routes {
 		r := &d.routes[i]
-		if methodMatch(r.method, method) && r.pattern == path {
+		if methodMatch(r.method, method) && r.pattern == path && d.answered(r) {
 			return r
 		}
 	}
 	for i := range d.routes {
 		r := &d.routes[i]
-		if !methodMatch(r.method, method) {
+		if !methodMatch(r.method, method) || !d.answered(r) {
 			continue
 		}
 		// gin-style :param segments match any single segment
@@ -409,6 +422,12 @@ func (d *Dispatcher) match(method, path string) *routeEntry {
 		}
 	}
 	return nil
+}
+
+// answered is false for a route whose plugin left too long ago; d.mu held.
+func (d *Dispatcher) answered(r *routeEntry) bool {
+	_, tooLong := d.isAway(r.pluginID)
+	return !tooLong
 }
 
 func methodMatch(pattern, method string) bool {
@@ -453,8 +472,22 @@ func (d *Dispatcher) IsRoutable(method, path string) bool {
 // be rewritten to, and whether that surface takes its tenant from the session
 // rather than from a slug in the URL.
 func (d *Dispatcher) FindDomainSurface(surface string) (manifest.DomainSurface, bool) {
-	_, declared, ok := d.reg.FindByDomainSurface(surface)
-	return declared, ok
+	if _, declared, ok := d.reg.FindByDomainSurface(surface); ok {
+		return declared, true
+	}
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	for id, a := range d.away {
+		if _, tooLong := d.isAway(id); tooLong {
+			continue
+		}
+		for _, s := range a.surfaces {
+			if s.Surface == surface {
+				return s, true // the plugin is back in a moment
+			}
+		}
+	}
+	return manifest.DomainSurface{}, false
 }
 
 // authorized reports whether the resolved identity (the ACTING user, fresh
@@ -496,6 +529,10 @@ func (d *Dispatcher) Dispatch(c *gin.Context) {
 	}
 
 	entry := d.match(method, path)
+	if d.Away(method, path) {
+		d.RefuseAway(c) // it left since the sign-in was checked
+		return
+	}
 	if entry == nil {
 		if home := d.homeFor(c); home != "" {
 			c.Redirect(http.StatusFound, home)

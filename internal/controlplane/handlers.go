@@ -431,6 +431,9 @@ func (h *Handlers) resetBreaker(c *gin.Context) {
 // unreachable, which is often exactly why an operator is doing this).
 func (h *Handlers) adminDeregister(c *gin.Context) {
 	pluginID := c.Param("id")
+	// Its routes go at once, also when it has left by itself already and only
+	// they are kept (dispatcher.Leave): this is how a plugin is uninstalled.
+	h.disp.RemoveRoutes(pluginID)
 	entry, ok := h.reg.Get(pluginID)
 	if !ok {
 		c.JSON(http.StatusOK, gin.H{"success": false})
@@ -438,7 +441,6 @@ func (h *Handlers) adminDeregister(c *gin.Context) {
 	}
 	name := entry.Info.PluginName
 	h.reg.Deregister(pluginID)
-	h.disp.RemoveRoutes(pluginID)
 	h.injector.RemoveRoutes(name)
 	protection.PluginsRegistered.Set(float64(len(h.reg.List())))
 	log.Printf("[controlplane] dashboard: force-deregistered %s (%s) by %s", name, pluginID, actor(c))
@@ -492,8 +494,8 @@ func (h *Handlers) register(c *gin.Context) {
 	// restarted without deregistering) so re-registration replaces instead of
 	// accumulating duplicates.
 	for _, oldID := range h.reg.IDsByName(m.Name) {
+		h.disp.Leave(oldID) // until AddRoutes below puts the new ones in place
 		h.reg.Deregister(oldID)
-		h.disp.RemoveRoutes(oldID)
 	}
 
 	pluginID := fmt.Sprintf("%s-%s", m.Name, uuid.New().String()[:8])
@@ -829,8 +831,8 @@ func (h *Handlers) deregister(c *gin.Context) {
 		return
 	}
 	name := entry.Info.PluginName
+	h.disp.Leave(req.PluginID) // stopping, most likely to start again
 	h.reg.Deregister(req.PluginID)
-	h.disp.RemoveRoutes(req.PluginID)
 	h.injector.RemoveRoutes(name)
 	protection.PluginsRegistered.Set(float64(len(h.reg.List())))
 	log.Printf("[controlplane] deregistered %s", req.PluginID)

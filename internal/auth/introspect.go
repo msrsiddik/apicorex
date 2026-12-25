@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"net/http"
 	"strings"
 	"sync"
@@ -223,6 +224,25 @@ func (i *Introspector) ResolvePlatform(ctx context.Context, rawToken string) (*I
 	return id, err
 }
 
+// refusedAs reads Identity's 401. Only what it says about the token ends a
+// session. A 401 for Core itself (a wrong plugin key, a signature its clock
+// rejects) says nothing about the caller, who would otherwise be signed out
+// for a mistake in the setup.
+func refusedAs(body io.Reader) error {
+	var out struct {
+		Error string `json:"error"`
+	}
+	_ = json.NewDecoder(io.LimitReader(body, 4096)).Decode(&out)
+	switch out.Error {
+	case ErrInvalidToken.Error():
+		return ErrInvalidToken
+	case ErrMembershipRevoked.Error():
+		return ErrMembershipRevoked
+	}
+	log.Printf("[auth] Identity refused Core's own call: %q", out.Error)
+	return ErrUnavailable
+}
+
 func (i *Introspector) fetchPlatform(ctx context.Context, rawToken string) (*Identity, error) {
 	baseURL, ok := i.reg.GetBaseURL("identity")
 	if !ok {
@@ -251,7 +271,7 @@ func (i *Introspector) fetchPlatform(ctx context.Context, rawToken string) (*Ide
 		}
 		return &id, nil
 	case http.StatusUnauthorized:
-		return nil, ErrInvalidToken
+		return nil, refusedAs(resp.Body)
 	default:
 		return nil, ErrUnavailable
 	}
@@ -286,11 +306,7 @@ func (i *Introspector) fetch(ctx context.Context, tokenHash, actingUserID string
 		id.TokenHash = tokenHash
 		return &id, nil
 	case http.StatusUnauthorized:
-		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		if strings.Contains(string(b), "membership revoked") {
-			return nil, ErrMembershipRevoked
-		}
-		return nil, ErrInvalidToken
+		return nil, refusedAs(resp.Body)
 	default:
 		return nil, ErrUnavailable
 	}

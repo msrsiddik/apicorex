@@ -45,7 +45,7 @@ func TestRejectRedirectsBrowsersAndKeepsWhereTheyWereGoing(t *testing.T) {
 	c := ginContextFor(w, httptest.NewRequest(http.MethodGet, "/accounting/accounts?as_of=2026-08-01", nil))
 	c.Request.Header.Set("Accept", "text/html")
 
-	rejectUnauthenticated(c, "/school/login", "missing authorization header")
+	rejectUnauthenticated(c, "/school/login", "missing authorization header", codeNotSignedIn)
 
 	if w.Code != http.StatusSeeOther {
 		t.Fatalf("status %d, want 303", w.Code)
@@ -63,7 +63,7 @@ func TestRejectKeepsJSONForApiClients(t *testing.T) {
 	c := ginContextFor(w, httptest.NewRequest(http.MethodGet, "/students", nil))
 	c.Request.Header.Set("Accept", "application/json")
 
-	rejectUnauthenticated(c, "/school/login", "missing authorization header")
+	rejectUnauthenticated(c, "/school/login", "missing authorization header", codeNotSignedIn)
 
 	if w.Code != http.StatusUnauthorized {
 		t.Fatalf("status %d, want 401 — an API client cannot follow a login", w.Code)
@@ -77,7 +77,7 @@ func TestRejectFallsBackToJSONWithoutALoginURL(t *testing.T) {
 	c := ginContextFor(w, httptest.NewRequest(http.MethodGet, "/accounting/accounts", nil))
 	c.Request.Header.Set("Accept", "text/html")
 
-	rejectUnauthenticated(c, "", "missing authorization header")
+	rejectUnauthenticated(c, "", "missing authorization header", codeNotSignedIn)
 
 	if w.Code != http.StatusUnauthorized {
 		t.Fatalf("status %d, want 401", w.Code)
@@ -95,7 +95,7 @@ func TestRejectAnswersHtmxWithAWholeWindowRedirectToThePage(t *testing.T) {
 		c.Request.Header.Set("HX-Request", "true")
 		c.Request.Header.Set("HX-Current-URL", "https://school.example.test/school/students?class=6")
 
-		rejectUnauthenticated(c, "/login", "missing authorization header")
+		rejectUnauthenticated(c, "/login", "missing authorization header", codeNotSignedIn)
 
 		if w.Code != http.StatusUnauthorized {
 			t.Fatalf("%s: status %d, want 401", method, w.Code)
@@ -116,7 +116,7 @@ func TestRejectHtmxNeverSendsAPersonToAnotherOrigin(t *testing.T) {
 		c.Request.Header.Set("HX-Request", "true")
 		c.Request.Header.Set("HX-Current-URL", current)
 
-		rejectUnauthenticated(c, "/login", "x")
+		rejectUnauthenticated(c, "/login", "x", codeNotSignedIn)
 
 		got := w.Header().Get("HX-Redirect")
 		if got == "" || got[0] != '/' || len(got) > 1 && got[1] == '/' {
@@ -131,7 +131,7 @@ func TestRejectLeavesNonHtmxRequestsAlone(t *testing.T) {
 	c := ginContextFor(w, httptest.NewRequest(http.MethodGet, "/school/fees", nil))
 	c.Request.Header.Set("Accept", "text/html")
 
-	rejectUnauthenticated(c, "/login", "x")
+	rejectUnauthenticated(c, "/login", "x", codeNotSignedIn)
 
 	if w.Code != http.StatusSeeOther || w.Header().Get("HX-Redirect") != "" {
 		t.Fatalf("status %d / HX-Redirect %q", w.Code, w.Header().Get("HX-Redirect"))
