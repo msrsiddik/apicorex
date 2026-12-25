@@ -384,7 +384,8 @@ Do not confuse the last two — the whole module system rests on the difference:
 - **Features** = whether *this institution* has the module at all. Per tenant —
   identical for every user of that tenant.
 
-On a public route (auth skipped) these headers are absent — check for empty values in your handler.
+On a public route these headers are absent when the caller is not signed in — check for empty values in your handler. When
+Core cannot ask Identity who a session belongs to, it answers 503 itself and your handler is not called.
 
 **Device-bound tenant tokens.** A tutor or staff member signed in to the app
 once (Identity's `POST /auth/session`) switches into each place they work with

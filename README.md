@@ -200,7 +200,10 @@ Removing a plugin on the dashboard drops its routes at once.
 A 401 from Core has a `code`. `invalid_token` and `membership_revoked` are
 Identity's word that the session is over. `not_signed_in` and `unknown_token`
 say only that Core was given no token, or none it knows. When Identity cannot
-be asked, or refuses Core's own call, the answer is 503.
+be asked, or refuses Core's own call, the answer is 503. That holds on a public
+route too, for a request that carries a session: a panel that shares its
+prefix with its login page would otherwise send a signed-in person there. Only
+a page's styles, scripts, pictures and fonts pass.
 
 `CONFIG_FILE`'s per-plugin entries are copied into the store at startup for a
 plugin that has never had limits there. Once a plugin has, the file no longer

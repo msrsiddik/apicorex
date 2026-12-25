@@ -190,8 +190,11 @@ func AuthWithLogin(introspector *auth.Introspector, loginURL string) gin.Handler
 }
 
 // OptionalAuth resolves whatever token is present and stores the identity for
-// IdentityFrom, but never rejects the request — a missing, malformed, or
-// invalid token just leaves the identity unset. For public routes.
+// IdentityFrom, and does not mind what it finds: a missing, malformed, or
+// invalid token just leaves the identity unset. For public routes. Only when
+// Identity cannot say whose the token is does it answer itself (503): passed
+// on as nobody's, a signed-in person would be sent to the login page, and a
+// form they just sent would be lost.
 //
 // A public route serves both an unauthenticated visitor (a login page, a
 // static asset) and, on the very same path, a signed-in one reading a
@@ -207,7 +210,12 @@ func OptionalAuth(introspector *auth.Introspector) gin.HandlerFunc {
 			return
 		}
 		if tok, isDPoP := accountToken(c); isDPoP {
-			if id, err := resolveAccount(c, introspector, tok); err == nil {
+			id, err := resolveAccount(c, introspector, tok)
+			if errors.Is(err, auth.ErrUnavailable) {
+				authUnavailable(c)
+				return
+			}
+			if err == nil {
 				c.Set(identityKey, id)
 				defer forgetOnAccountSignOut(c, introspector, tok)
 			}
@@ -241,12 +249,26 @@ func OptionalAuth(introspector *auth.Introspector) gin.HandlerFunc {
 			c.Next()
 			return
 		}
+		if errors.Is(err, auth.ErrUnavailable) && !pagePart(c.Request) {
+			authUnavailable(c)
+			return
+		}
 		// A device-bound token without its proof stays anonymous.
 		if err == nil && id.CnfJKT == "" {
 			c.Set(identityKey, id)
 		}
 		c.Next()
 	}
+}
+
+// pagePart reports whether a browser asks for a page's style, script, picture
+// or font: the same for everybody, so never held back for the cookie it carries.
+func pagePart(r *http.Request) bool {
+	switch r.Header.Get("Sec-Fetch-Dest") {
+	case "style", "script", "image", "font":
+		return true
+	}
+	return false
 }
 
 // deviceToken pulls the caller's device token from the Authorization header,

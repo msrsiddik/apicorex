@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -97,5 +98,52 @@ func TestSignOutEverywhereForgetsTheCallersToken(t *testing.T) {
 	do("POST", "/identity/auth/logout-all")
 	if got := do("GET", "/x"); got != http.StatusUnauthorized {
 		t.Errorf("after sign out everywhere the caller's token still works: %d, want 401", got)
+	}
+}
+
+// A signed-in person on a public path (a panel shares its prefix with its
+// login page) is not taken for a stranger while Identity cannot be asked: the
+// plugin would send them to the login, and a form just posted would be lost.
+func TestOptionalAuth_IdentityAwayIsNotSignedOut(t *testing.T) {
+	gone := httptest.NewServer(http.NotFoundHandler())
+	gone.Close()
+	gin.SetMode(gin.ReleaseMode)
+	r := gin.New()
+	r.Use(OptionalAuth(auth.NewIntrospector(stubLookup{url: gone.URL}, "test-key")))
+	r.NoRoute(func(c *gin.Context) { c.Redirect(http.StatusSeeOther, "/login") })
+
+	for _, c := range []struct {
+		name, method, cookie, authz, accept, dest string
+		want                                      int
+	}{
+		{"a page", "GET", "zdt_good", "", "text/html", "document", 503},
+		{"a form", "POST", "zdt_good", "", "text/html", "document", 503},
+		{"a script's request", "GET", "zdt_good", "", "*/*", "empty", 503},
+		{"an app", "GET", "", "Bearer zdt_good", "application/json", "", 503},
+		{"an account's phone", "GET", "", "DPoP zat_good", "application/json", "", 503},
+		{"a console admin", "GET", "zpa_good", "", "text/html", "document", 503},
+		{"the page's style", "GET", "zdt_good", "", "text/css,*/*;q=0.1", "style", 303},
+		{"a visitor", "GET", "", "", "text/html", "document", 303},
+		{"a token Core does not know", "GET", "", "Bearer szp_x", "application/json", "", 303},
+	} {
+		req := httptest.NewRequest(c.method, "/school/students", nil)
+		if strings.HasPrefix(c.cookie, "zpa_") {
+			req.AddCookie(&http.Cookie{Name: ConsoleCookie, Value: c.cookie})
+		} else if c.cookie != "" {
+			req.AddCookie(&http.Cookie{Name: TokenCookie, Value: c.cookie})
+		}
+		for k, v := range map[string]string{"Authorization": c.authz, "Accept": c.accept, "Sec-Fetch-Dest": c.dest} {
+			if v != "" {
+				req.Header.Set(k, v)
+			}
+		}
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		if w.Code != c.want {
+			t.Errorf("%s: %d, want %d", c.name, w.Code, c.want)
+		}
+		if page := strings.HasPrefix(w.Header().Get("Content-Type"), "text/html"); c.want == 503 && page != (c.accept == "text/html") {
+			t.Errorf("%s: a page is %v: %s", c.name, page, w.Header().Get("Content-Type"))
+		}
 	}
 }
