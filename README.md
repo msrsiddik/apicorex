@@ -167,7 +167,8 @@ All via environment variables (secrets never hardcoded):
 | `STORE_PATH` | `data/core.db` (`/data/core.db` in the image) | The config store's SQLite file |
 | `CORE_MASTER_KEY` | empty | 32 random bytes, base64 (`openssl rand -base64 32`). Seals secrets in the config store, including the key Core signs plugin headers with (PLUGIN_GUIDE.md, "Signed headers"); unset means the dashboard cannot save any, and the signing key lives in memory and changes on every restart |
 | `STORE_SNAPSHOT_INTERVAL` | `24h` | How often the store snapshots itself into `snapshots/` beside the file; `0` turns it off |
-| `STORE_SNAPSHOT_KEEP` | `7` | Snapshots kept |
+| `STORE_SNAPSHOT_KEEP` | `7` | Snapshots kept on the server (this environment's). At least 1: `0` or less is raised to 1, with a warning |
+| `CORE_ENVIRONMENT` | `default` | This deployment's name — `prod`, `staging` — put into every store snapshot's file name (`core-<environment>-<time>.db`). Pruning, here and on the remote, only ever touches this environment's copies, so deployments sharing one `STORE_BACKUP_REMOTE` path do not prune each other's. Give each deployment its own. 1–32 lowercase letters, digits, inner hyphens; anything else is lower-cased and hyphenated with a warning |
 | `STORE_BACKUP_REMOTE` | empty | rclone `remote:path` snapshots are copied to (30 daily, 12 monthly kept there), e.g. `gdrive-crypt:core-store` |
 | `STORE_RCLONE_CONF_B64` | empty | The rclone config, base64 (`base64 -w0 rclone.conf`). Needed with `STORE_BACKUP_REMOTE` |
 | `SEED_DATABASE_URL` | empty | Sets the default plugin database connection once, on a store that has none; ignored afterwards |
@@ -212,6 +213,18 @@ Secrets in it are sealed with `CORE_MASTER_KEY` (AES-256-GCM). Keep a copy of
 the key somewhere other than the server: a store, or a backup of one, cannot
 be read without it.
 
+A database connection saved on the dashboard reaches running plugins on their
+next heartbeat (about 15 seconds), and a plugin on Core's config swaps its
+pool without a restart — so a change of the default's connection string
+moves every plugin without one of its own, and whatever they write from then
+on lands in the new database. A save (`PUT /_core/admin/db-config/:plugin`)
+or override removal (`DELETE`) that would move a plugin to a different
+database is refused with `400` and `"code": "confirm_switch_required"`,
+listing `affected_plugins`, unless it carries `"confirm_switch": true` (for
+`DELETE` also `?confirm_switch=true`). Keeping the connection string, or
+setting the one already in use, needs no confirmation. The dashboard shows
+the list and asks first.
+
 Backups:
 
 - **Snapshots** are taken on a schedule into `snapshots/` next to the file,
@@ -222,6 +235,13 @@ Backups:
   off the server through rclone (a crypt remote over Google Drive, say), and
   the screen shows which copies got there. Keep `CORE_MASTER_KEY` and the
   rclone config somewhere other than that remote.
+  Names carry `CORE_ENVIRONMENT` (`core-prod-20261225T020000Z.db`), and each
+  deployment prunes only its own: the newest `STORE_SNAPSHOT_KEEP` on the
+  server, and on the remote the newest of each of the last 30 days and 12
+  months that have one. Every retention count is at least 1. Copies named the
+  older way, without an environment (`core-20261225T020000Z.db`), may belong
+  to any deployment that shared the remote, so none is ever deleted
+  automatically — remove them by hand once newer copies cover them.
 - **On demand**, from a shell: `docker compose exec core /app/apicorex store
   backup /data/manual.db`. The copy is consistent even while Core is running.
   Copy it off the server for a backup that survives losing the volume.

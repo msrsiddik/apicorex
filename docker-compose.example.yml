@@ -48,6 +48,9 @@ services:
       # Daily snapshots into /data/snapshots, a week kept. 0 turns them off.
       STORE_SNAPSHOT_INTERVAL: 24h
       STORE_SNAPSHOT_KEEP: "7"
+      # This deployment's name in every snapshot's file name; pruning only
+      # touches its own copies. Give staging and prod different ones.
+      CORE_ENVIRONMENT: default
       # Off-site copies of the snapshots, through rclone — e.g. a crypt remote
       # over Google Drive, "gdrive-crypt:core-store". Both or neither. Keep
       # CORE_MASTER_KEY out of that remote: a copy opens only with it.

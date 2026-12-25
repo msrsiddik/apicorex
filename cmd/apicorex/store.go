@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/msrsiddik/apicorex/internal/headersig"
@@ -75,7 +76,8 @@ func seedDefaultDBConfig(ctx context.Context, st *store.Store) {
 
 // snapshotSettings reads how often the store snapshots itself and how many
 // snapshots it keeps. Daily and a week's worth unless told otherwise; an
-// interval of 0 turns snapshots off.
+// interval of 0 turns snapshots off. A keep of 0 or less is raised to 1: no
+// retention setting may mean "keep none".
 func snapshotSettings() (dir string, interval time.Duration, keep int) {
 	path := envOr("STORE_PATH", filepath.Join("data", "core.db"))
 	dir = filepath.Join(filepath.Dir(path), "snapshots")
@@ -92,14 +94,51 @@ func snapshotSettings() (dir string, interval time.Duration, keep int) {
 
 	keep = 7
 	if v := os.Getenv("STORE_SNAPSHOT_KEEP"); v != "" {
-		n, err := strconv.Atoi(v)
-		if err != nil || n < 1 {
-			log.Printf("[warn] STORE_SNAPSHOT_KEEP=%q is not a positive number; keeping %d", v, keep)
-		} else {
+		n, err := strconv.Atoi(strings.TrimSpace(v))
+		switch {
+		case err != nil:
+			log.Printf("[warn] STORE_SNAPSHOT_KEEP=%q is not a number; keeping %d", v, keep)
+		case n < 1:
+			log.Printf("[warn] STORE_SNAPSHOT_KEEP=%d would keep none; keeping 1", n)
+			keep = 1
+		default:
 			keep = n
 		}
 	}
 	return dir, interval, keep
+}
+
+// coreEnvironment is the deployment's name from CORE_ENVIRONMENT — "prod",
+// "staging" — which goes into every store snapshot's file name so two
+// deployments copying to the same remote path never prune each other's
+// copies. Unset is snapshots.DefaultEnvironment ("default"). A value that
+// cannot go into a file name is lower-cased and its other characters made
+// hyphens, with a warning, rather than stopping Core or the snapshots.
+func coreEnvironment() string {
+	raw := strings.TrimSpace(os.Getenv("CORE_ENVIRONMENT"))
+	if raw == "" {
+		return snapshots.DefaultEnvironment
+	}
+	if snapshots.ValidEnvironment(raw) {
+		return raw
+	}
+	var b strings.Builder
+	for _, r := range strings.ToLower(raw) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('-')
+		}
+	}
+	env := strings.Trim(b.String(), "-")
+	if len(env) > 32 {
+		env = strings.Trim(env[:32], "-")
+	}
+	if !snapshots.ValidEnvironment(env) {
+		env = snapshots.DefaultEnvironment
+	}
+	log.Printf("[warn] CORE_ENVIRONMENT=%q cannot go into a file name; using %q", raw, env)
+	return env
 }
 
 // newSnapshots sets up the store's snapshots: on the schedule above, kept on
@@ -125,8 +164,9 @@ func newSnapshots(st *store.Store) *snapshots.Manager {
 	case target != "" || conf != "":
 		log.Printf("[warn] off-site store snapshots need both STORE_BACKUP_REMOTE and STORE_RCLONE_CONF_B64; they stay on this server only")
 	}
+	env := coreEnvironment()
 	m, err := snapshots.New(snapshots.Config{
-		Dir: dir, Interval: interval, Keep: keep,
+		Dir: dir, Environment: env, Interval: interval, Keep: keep,
 		RemoteDaily: 30, RemoteMonthly: 12,
 	}, st, remote)
 	if err != nil {
@@ -137,7 +177,7 @@ func newSnapshots(st *store.Store) *snapshots.Manager {
 	if remote != nil {
 		where = "this server and " + remote.String()
 	}
-	log.Printf("[snapshots] every %s into %s, kept on %s", interval, dir, where)
+	log.Printf("[snapshots] every %s into %s as environment %q, kept on %s", interval, dir, env, where)
 	return m
 }
 

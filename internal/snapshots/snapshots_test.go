@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -71,6 +72,7 @@ func manager(t *testing.T, store Backer, remote Remote, keep int) *Manager {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(m.bg.Wait) // before the directory goes
 	return m
 }
 
@@ -84,7 +86,7 @@ func TestTakeListOpen(t *testing.T) {
 	m := manager(t, fakeStore{}, nil, 7)
 	at(m, "2026-10-10T02:30:00Z")
 	s, err := m.Take(context.Background())
-	if err != nil || s.Name != "core-20261010T023000Z.db" || s.Size == 0 {
+	if err != nil || s.Name != "core-default-20261010T023000Z.db" || s.Size == 0 || s.Environment != "default" || s.Legacy {
 		t.Fatalf("%+v %v", s, err)
 	}
 	f, err := m.Open(s.Name)
@@ -92,7 +94,7 @@ func TestTakeListOpen(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.Close()
-	for _, bad := range []string{"../core.db", "core.db", "core-20261010T023000Z.db.uploaded", "x"} {
+	for _, bad := range []string{"../core.db", "core.db", "core-default-20261010T023000Z.db.uploaded", "core--20261010T023000Z.db", "core-Prod-20261010T023000Z.db", "x"} {
 		if _, err := m.Open(bad); !errors.Is(err, ErrNotFound) {
 			t.Errorf("%q opened: %v", bad, err)
 		}
@@ -136,7 +138,7 @@ func TestKeepsNewestLocally(t *testing.T) {
 		}
 	}
 	list, _ := m.List()
-	if len(list) != 2 || list[0].Name != "core-20261010T023000Z.db" || list[1].Name != "core-20261009T023000Z.db" {
+	if len(list) != 2 || list[0].Name != "core-default-20261010T023000Z.db" || list[1].Name != "core-default-20261009T023000Z.db" {
 		t.Fatalf("%+v", list)
 	}
 }
@@ -181,11 +183,11 @@ func TestRemoteKeepsDailyAndMonthly(t *testing.T) {
 	start := time.Date(2026, 10, 10, 2, 30, 0, 0, time.UTC)
 	for d := 0; d < 40; d++ {
 		for h := 0; h < 3; h++ {
-			names = append(names, "core-"+start.AddDate(0, 0, -d).Add(time.Duration(h)*time.Hour).Format(stampFmt)+".db")
+			names = append(names, "core-prod-"+start.AddDate(0, 0, -d).Add(time.Duration(h)*time.Hour).Format(stampFmt)+".db")
 		}
 	}
 	for mo := 2; mo < 15; mo++ {
-		names = append(names, "core-"+start.AddDate(0, -mo, 0).Format(stampFmt)+".db")
+		names = append(names, "core-prod-"+start.AddDate(0, -mo, 0).Format(stampFmt)+".db")
 	}
 	keep := keepRemote(names, 30, 12)
 	days, months := map[string]bool{}, map[string]bool{}
@@ -197,7 +199,7 @@ func TestRemoteKeepsDailyAndMonthly(t *testing.T) {
 	if len(keep) > 30+12 {
 		t.Errorf("kept %d, more than one per day and month", len(keep))
 	}
-	if !keep["core-20261010T043000Z.db"] {
+	if !keep["core-prod-20261010T043000Z.db"] {
 		t.Error("the newest was not kept")
 	}
 	if len(months) != 12 {
@@ -212,5 +214,143 @@ func TestNoRemoteNoUpload(t *testing.T) {
 	list, _ := m.List()
 	if list[0].Uploaded {
 		t.Fatal("marked uploaded with no remote")
+	}
+}
+
+// pinnedClock is at for tests whose background uploads read the clock while
+// the test moves it.
+func pinnedClock(m *Manager) func(ts string) {
+	var ns atomic.Int64
+	m.now = func() time.Time { return time.Unix(0, ns.Load()).UTC() }
+	return func(ts string) {
+		tm, _ := time.Parse(time.RFC3339, ts)
+		ns.Store(tm.UnixNano())
+	}
+}
+
+func managerIn(t *testing.T, env string, remote Remote, keep, daily, monthly int) *Manager {
+	t.Helper()
+	m, err := New(Config{Dir: t.TempDir(), Environment: env, Keep: keep, RemoteDaily: daily, RemoteMonthly: monthly}, fakeStore{}, remote)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(m.bg.Wait) // before the directory goes
+	return m
+}
+
+func TestNamesCarryTheEnvironment(t *testing.T) {
+	m := managerIn(t, "staging", nil, 7, 30, 12)
+	at(m, "2026-10-10T02:30:00Z")
+	s, err := m.Take(context.Background())
+	if err != nil || s.Name != "core-staging-20261010T023000Z.db" || s.Environment != "staging" {
+		t.Fatalf("%+v %v", s, err)
+	}
+	if st := m.Status(); st.Environment != "staging" {
+		t.Errorf("status environment %q", st.Environment)
+	}
+	if got := stampOf(s.Name); !got.Equal(time.Date(2026, 10, 10, 2, 30, 0, 0, time.UTC)) {
+		t.Errorf("time read back as %v", got)
+	}
+	for _, bad := range []string{"Prod", "-prod", "prod-", "pr od", "a/b", strings.Repeat("a", 33)} {
+		if _, err := New(Config{Dir: t.TempDir(), Environment: bad, Keep: 1}, fakeStore{}, nil); err == nil {
+			t.Errorf("environment %q accepted", bad)
+		}
+	}
+}
+
+// Local pruning counts and deletes only this environment's snapshots. A
+// legacy name (no environment) and another environment's are left alone.
+func TestLocalPruneOnlyThisEnvironment(t *testing.T) {
+	m := managerIn(t, "prod", nil, 2, 30, 12)
+	others := []string{"core-20261001T000000Z.db", "core-20261002T000000Z.db", "core-staging-20261003T000000Z.db"}
+	for _, n := range others {
+		os.WriteFile(filepath.Join(m.cfg.Dir, n), []byte("x"), 0o600)
+	}
+	for _, ts := range []string{"2026-10-08T02:30:00Z", "2026-10-09T02:30:00Z", "2026-10-10T02:30:00Z"} {
+		at(m, ts)
+		if _, err := m.Take(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	list, _ := m.List()
+	got := map[string]bool{}
+	for _, s := range list {
+		got[s.Name] = true
+	}
+	for _, n := range append(others, "core-prod-20261010T023000Z.db", "core-prod-20261009T023000Z.db") {
+		if !got[n] {
+			t.Errorf("%s was pruned", n)
+		}
+	}
+	if got["core-prod-20261008T023000Z.db"] || len(list) != 5 {
+		t.Errorf("prod kept more than 2: %v", got)
+	}
+	for _, s := range list {
+		if (s.Environment == "") != s.Legacy {
+			t.Errorf("%s: environment %q legacy %v", s.Name, s.Environment, s.Legacy)
+		}
+	}
+}
+
+// Two deployments sharing a remote path: each prunes only its own copies,
+// and neither ever deletes a legacy copy.
+func TestRemotePruneOnlyThisEnvironment(t *testing.T) {
+	r := &fakeRemote{files: map[string]bool{}}
+	start := time.Date(2026, 10, 10, 2, 30, 0, 0, time.UTC)
+	for d := 0; d < 5; d++ {
+		stamp := start.AddDate(0, 0, -d).Format(stampFmt)
+		r.files["core-staging-"+stamp+".db"] = true
+		r.files["core-"+stamp+".db"] = true
+	}
+	m := managerIn(t, "prod", r, 7, 1, 1)
+	set := pinnedClock(m)
+	for _, ts := range []string{"2026-10-08T02:30:00Z", "2026-10-09T02:30:00Z", "2026-10-10T02:30:00Z"} {
+		set(ts)
+		m.Take(context.Background())
+	}
+	m.Upload(context.Background())
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	prod, staging, legacy := 0, 0, 0
+	for n := range r.files {
+		switch env, _, _ := parseName(n); env {
+		case "prod":
+			prod++
+		case "staging":
+			staging++
+		case "":
+			legacy++
+		}
+	}
+	if prod != 1 || !r.files["core-prod-20261010T023000Z.db"] {
+		t.Errorf("prod copies %d, want only the newest: %v", prod, r.files)
+	}
+	if staging != 5 || legacy != 5 {
+		t.Errorf("another environment's or legacy copies pruned: staging %d legacy %d", staging, legacy)
+	}
+}
+
+// A retention of 0 or less would keep nothing — on the remote, delete every
+// copy. Each is raised to 1.
+func TestRetentionFloorIsOne(t *testing.T) {
+	r := &fakeRemote{files: map[string]bool{}}
+	m := managerIn(t, "", r, 0, 0, -3)
+	if m.cfg.Keep != 1 || m.cfg.RemoteDaily != 1 || m.cfg.RemoteMonthly != 1 || m.cfg.Environment != DefaultEnvironment {
+		t.Fatalf("%+v", m.cfg)
+	}
+	set := pinnedClock(m)
+	set("2026-10-09T02:30:00Z")
+	m.Take(context.Background())
+	set("2026-10-10T02:30:00Z")
+	m.Take(context.Background())
+	m.Upload(context.Background())
+	if list, _ := m.List(); len(list) != 1 {
+		t.Errorf("local kept %d, want 1", len(list))
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.files) != 1 {
+		t.Errorf("remote kept %d, want 1: %v", len(r.files), r.files)
 	}
 }

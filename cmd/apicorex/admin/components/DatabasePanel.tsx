@@ -9,7 +9,9 @@ import {
   fetchPostgres,
   rollbackDBConfig,
   saveDBConfig,
+  switchRefusal,
   testDBConfig,
+  type DBConfigInput,
   type DBConfigOverview,
   type DBConfigRow,
   type DBConfigVersion,
@@ -55,6 +57,34 @@ function label(plugin: string): string {
   return plugin === DEFAULT_PLUGIN ? "Default (all plugins)" : plugin;
 }
 
+// A saved connection string reaches running plugins on their next heartbeat,
+// about 15 seconds, and they swap their pool without a restart. These say so
+// before a change that moves them; Core refuses such a change unless it is
+// confirmed.
+const SWITCH_AFTER =
+  "This happens within about 15 seconds, on their next heartbeat, without a restart. Anything they write " +
+  "from then on lands in the new database; nothing already in the old one is copied over.";
+
+function switchMessage(plugin: string, affected: string[]): string {
+  if (plugin === DEFAULT_PLUGIN) {
+    const who = affected.length
+      ? `These plugins use the default connection and will switch to the new database:\n\n${affected.map((n) => `  • ${n}`).join("\n")}`
+      : "No plugin uses the default connection right now. Plugins that start using it later connect to the new database.";
+    return `Change the default database?\n\n${who}\n\n${SWITCH_AFTER}\n\nSave and switch?`;
+  }
+  return (
+    `Move "${plugin}" to a different database?\n\n"${plugin}" will switch to the new database. ${SWITCH_AFTER}` +
+    "\n\nSave and switch?"
+  );
+}
+
+function removeSwitchMessage(plugin: string): string {
+  return (
+    `Remove "${plugin}"'s own settings?\n\nIt has its own connection string, so "${plugin}" will switch to the ` +
+    `default's database and use the default for everything else. ${SWITCH_AFTER}\n\nRemove and switch?`
+  );
+}
+
 export default function DatabasePanel() {
   const [data, setData] = useState<DBConfigOverview | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -91,9 +121,23 @@ export default function DatabasePanel() {
   const defaultRow = rowFor(DEFAULT_PLUGIN);
 
   async function removeOverride(plugin: string) {
-    if (!window.confirm(`Remove "${plugin}"'s own settings? It will use the default for everything.`)) return;
     try {
-      await deleteDBConfig(plugin);
+      if (rowFor(plugin)?.has_dsn) {
+        // Its own connection string goes: it moves to the default's database.
+        if (!window.confirm(removeSwitchMessage(plugin))) return;
+        await deleteDBConfig(plugin, true);
+      } else {
+        if (!window.confirm(`Remove "${plugin}"'s own settings? It will use the default for everything.`)) return;
+        try {
+          await deleteDBConfig(plugin);
+        } catch (e) {
+          // The page was out of date and the plugin does have a connection
+          // string of its own: Core says so, and asks again.
+          if (switchRefusal(e) === null) throw e;
+          if (!window.confirm(removeSwitchMessage(plugin))) return;
+          await deleteDBConfig(plugin, true);
+        }
+      }
       await load();
     } catch (e) {
       window.alert(e instanceof Error ? e.message : String(e));
@@ -436,8 +480,19 @@ function Editor({
     }
     setErr(null);
     setBusy(true);
+    const input: DBConfigInput = { dsn_action: action, dsn: action === "set" ? dsn : undefined, pool: p, note };
     try {
-      await saveDBConfig(plugin, { dsn_action: action, dsn: action === "set" ? dsn : undefined, pool: p, note });
+      try {
+        await saveDBConfig(plugin, input);
+      } catch (e) {
+        // Only Core knows whether the new string is the one in use (the page
+        // never sees a stored DSN): it refuses a save that moves plugins and
+        // names them, and the save goes again once that is confirmed.
+        const affected = switchRefusal(e);
+        if (affected === null) throw e;
+        if (!window.confirm(switchMessage(plugin, affected))) return;
+        await saveDBConfig(plugin, { ...input, confirm_switch: true });
+      }
       onDone();
     } catch (e) {
       setErr(e instanceof Error ? e.message : String(e));

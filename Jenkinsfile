@@ -92,7 +92,8 @@ pipeline {
 
         // ── Config store ────────────────────────────────────────────────────
         string(name: 'STORE_SNAPSHOT_INTERVAL', defaultValue: '', description: 'How often the config store snapshots itself onto its volume, Go duration; 0 turns it off (compose default: 24h)')
-        string(name: 'STORE_SNAPSHOT_KEEP', defaultValue: '', description: 'Snapshots kept (compose default: 7)')
+        string(name: 'STORE_SNAPSHOT_KEEP', defaultValue: '', description: 'Snapshots kept, at least 1 (compose default: 7)')
+        string(name: 'CORE_ENVIRONMENT', defaultValue: '', description: 'This deployment\'s name (prod, staging) in every store snapshot\'s file name; pruning only touches its own copies, so deployments sharing STORE_BACKUP_REMOTE must differ (compose default: default)')
         string(name: 'STORE_BACKUP_REMOTE', defaultValue: '', description: 'rclone remote:path the store\'s snapshots are copied to, e.g. gdrive-crypt:core-store. Blank keeps them on the server only. Set, it needs the STORE_RCLONE_CONF_B64 credential.')
 
         // ── Secrets ─────────────────────────────────────────────────────────
@@ -236,6 +237,7 @@ pipeline {
                 HEALTH_INTERVAL = "${params.HEALTH_INTERVAL}"
                 STORE_SNAPSHOT_INTERVAL = "${params.STORE_SNAPSHOT_INTERVAL}"
                 STORE_SNAPSHOT_KEEP = "${params.STORE_SNAPSHOT_KEEP}"
+                CORE_ENVIRONMENT = "${params.CORE_ENVIRONMENT}"
                 STORE_BACKUP_REMOTE = "${params.STORE_BACKUP_REMOTE}"
                 // From the Credentials Store, not a parameter — see the note
                 // at the top of this file.

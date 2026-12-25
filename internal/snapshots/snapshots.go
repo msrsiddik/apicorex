@@ -38,21 +38,41 @@ type Remote interface {
 
 // Config is how the manager is set up.
 type Config struct {
-	Dir      string
-	Interval time.Duration // 0 turns scheduled snapshots off
-	Keep     int           // newest kept on the server
+	Dir string
+	// Environment names the deployment in every snapshot's file name
+	// (core-<environment>-<time>.db), and pruning only ever counts and
+	// deletes this environment's files. Staging and production copying to the
+	// same remote path would otherwise prune each other's copies. Empty is
+	// DefaultEnvironment; anything else must pass ValidEnvironment.
+	Environment string
+	Interval    time.Duration // 0 turns scheduled snapshots off
+	Keep        int           // newest kept on the server; at least 1
 	// RemoteDaily and RemoteMonthly are kept on the remote: the newest of
-	// each of the last that-many days and months that have one.
+	// each of the last that-many days and months that have one. At least 1
+	// each.
 	RemoteDaily, RemoteMonthly int
 }
 
+// DefaultEnvironment is the environment of a deployment that names none.
+const DefaultEnvironment = "default"
+
+var envRE = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$`)
+
+// ValidEnvironment reports whether env can go into a snapshot's name: 1 to 32
+// lowercase letters, digits and inner hyphens.
+func ValidEnvironment(env string) bool { return envRE.MatchString(env) }
+
 // Snapshot is one stored copy.
 type Snapshot struct {
-	Name       string     `json:"name"`
-	Size       int64      `json:"size"`
-	CreatedAt  time.Time  `json:"created_at"`
-	Uploaded   bool       `json:"uploaded"`
-	UploadedAt *time.Time `json:"uploaded_at,omitempty"`
+	Name string `json:"name"`
+	// Environment is the one in the name; empty for a legacy name from
+	// before names carried one (core-<time>.db).
+	Environment string     `json:"environment"`
+	Legacy      bool       `json:"legacy,omitempty"`
+	Size        int64      `json:"size"`
+	CreatedAt   time.Time  `json:"created_at"`
+	Uploaded    bool       `json:"uploaded"`
+	UploadedAt  *time.Time `json:"uploaded_at,omitempty"`
 }
 
 // Status is what the dashboard shows above the list.
@@ -65,6 +85,7 @@ type Status struct {
 	Remote           string     `json:"remote,omitempty"`
 	Interval         string     `json:"interval"`
 	Keep             int        `json:"keep"`
+	Environment      string     `json:"environment"`
 }
 
 // ErrNotFound is returned for a name that is not a stored snapshot.
@@ -77,7 +98,35 @@ const (
 	markerExt = ".uploaded"
 )
 
-var nameRE = regexp.MustCompile(`^core-\d{8}T\d{6}Z\.db$`)
+// nameRE matches core-<environment>-<time>.db, and the legacy
+// core-<time>.db written before names carried an environment. The time is
+// fixed-width with an upper-case T and Z, which no environment can contain,
+// so the two never read as each other.
+var nameRE = regexp.MustCompile(`^core-(?:([a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?)-)?(\d{8}T\d{6}Z)\.db$`)
+
+// parseName splits a snapshot's file name. ok is false for anything the
+// manager does not write; env is empty for a legacy name.
+func parseName(name string) (env string, at time.Time, ok bool) {
+	m := nameRE.FindStringSubmatch(name)
+	if m == nil {
+		return "", time.Time{}, false
+	}
+	at, err := time.Parse(stampFmt, m[2])
+	if err != nil {
+		return "", time.Time{}, false
+	}
+	return m[1], at, true
+}
+
+// atLeastOne is the floor under every retention count: 0 or less would mean
+// "keep none", and for the remote that is "delete every copy".
+func atLeastOne(name string, n int) int {
+	if n < 1 {
+		log.Printf("[warn] snapshots: %s=%d keeps nothing; keeping 1", name, n)
+		return 1
+	}
+	return n
+}
 
 // Manager takes and keeps the snapshots.
 type Manager struct {
@@ -86,14 +135,24 @@ type Manager struct {
 	remote Remote // nil when no remote is configured
 	now    func() time.Time
 
-	take   sync.Mutex // one snapshot at a time
-	upload sync.Mutex // one upload pass at a time
+	take   sync.Mutex     // one snapshot at a time
+	upload sync.Mutex     // one upload pass at a time
+	bg     sync.WaitGroup // uploads Take started in the background
 	mu     sync.Mutex
 	status Status
 }
 
 // New builds a manager. remote may be nil.
 func New(cfg Config, store Backer, remote Remote) (*Manager, error) {
+	if cfg.Environment == "" {
+		cfg.Environment = DefaultEnvironment
+	}
+	if !ValidEnvironment(cfg.Environment) {
+		return nil, fmt.Errorf("snapshots: environment %q: use 1-32 lowercase letters, digits and inner hyphens", cfg.Environment)
+	}
+	cfg.Keep = atLeastOne("keep", cfg.Keep)
+	cfg.RemoteDaily = atLeastOne("remote daily", cfg.RemoteDaily)
+	cfg.RemoteMonthly = atLeastOne("remote monthly", cfg.RemoteMonthly)
 	if err := os.MkdirAll(cfg.Dir, 0o700); err != nil {
 		return nil, fmt.Errorf("snapshots: create %s: %w", cfg.Dir, err)
 	}
@@ -109,6 +168,7 @@ func New(cfg Config, store Backer, remote Remote) (*Manager, error) {
 	}
 	m.status.Interval = cfg.Interval.String()
 	m.status.Keep = cfg.Keep
+	m.status.Environment = cfg.Environment
 	return m, nil
 }
 
@@ -120,7 +180,7 @@ func (m *Manager) Take(ctx context.Context) (Snapshot, error) {
 	defer m.take.Unlock()
 
 	at := m.now().UTC()
-	name := prefix + at.Format(stampFmt) + suffix
+	name := prefix + m.cfg.Environment + "-" + at.Format(stampFmt) + suffix
 	final := filepath.Join(m.cfg.Dir, name)
 	if _, err := os.Stat(final); err == nil {
 		// Two in the same second: the one there is as good as a new one.
@@ -148,7 +208,9 @@ func (m *Manager) Take(ctx context.Context) (Snapshot, error) {
 	if err := m.pruneLocal(); err != nil {
 		log.Printf("[snapshots] prune: %v", err)
 	}
+	m.bg.Add(1)
 	go func() {
+		defer m.bg.Done()
 		uctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 		defer cancel()
 		m.Upload(uctx)
@@ -200,14 +262,18 @@ func (m *Manager) List() ([]Snapshot, error) {
 	}
 	out := []Snapshot{}
 	for _, e := range entries {
-		if e.IsDir() || !nameRE.MatchString(e.Name()) {
+		if e.IsDir() {
+			continue
+		}
+		env, created, ok := parseName(e.Name())
+		if !ok {
 			continue
 		}
 		info, err := e.Info()
 		if err != nil {
 			continue
 		}
-		s := Snapshot{Name: e.Name(), Size: info.Size(), CreatedAt: stampOf(e.Name())}
+		s := Snapshot{Name: e.Name(), Environment: env, Legacy: env == "", Size: info.Size(), CreatedAt: created}
 		if mk, err := os.ReadFile(filepath.Join(m.cfg.Dir, e.Name()+markerExt)); err == nil {
 			if t, err := time.Parse(time.RFC3339, strings.TrimSpace(string(mk))); err == nil {
 				s.Uploaded, s.UploadedAt = true, &t
@@ -220,8 +286,17 @@ func (m *Manager) List() ([]Snapshot, error) {
 }
 
 func stampOf(name string) time.Time {
-	t, _ := time.Parse(stampFmt, strings.TrimSuffix(strings.TrimPrefix(name, prefix), suffix))
+	_, t, _ := parseName(name)
 	return t
+}
+
+// ours reports whether name is a snapshot of this environment — the only
+// files pruning may count or delete. A legacy name is nobody's: it may have
+// come from any deployment that shared the place, so it is never deleted
+// automatically; the operator removes those by hand once they are not needed.
+func (m *Manager) ours(name string) bool {
+	env, _, ok := parseName(name)
+	return ok && env == m.cfg.Environment
 }
 
 // Open returns a stored snapshot for download. Only names the manager writes
@@ -254,15 +329,17 @@ func (m *Manager) Status() Status {
 }
 
 func (m *Manager) pruneLocal() error {
-	if m.cfg.Keep <= 0 {
-		return nil
-	}
 	list, err := m.List()
 	if err != nil {
 		return err
 	}
-	for i, s := range list {
-		if i < m.cfg.Keep {
+	kept := 0
+	for _, s := range list {
+		if !m.ours(s.Name) {
+			continue
+		}
+		if kept < m.cfg.Keep {
+			kept++
 			continue
 		}
 		if err := os.Remove(filepath.Join(m.cfg.Dir, s.Name)); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -313,7 +390,7 @@ func (m *Manager) Upload(ctx context.Context) {
 	}
 	var names []string
 	for _, n := range remote {
-		if nameRE.MatchString(n) {
+		if m.ours(n) {
 			names = append(names, n)
 		}
 	}
@@ -338,10 +415,10 @@ func (m *Manager) setUploadError(err error) {
 // keepRemote keeps the newest snapshot of each of the last daily days and
 // monthly months that have one. Counting days that have a copy, not calendar
 // days, means a server off for a month does not come back to find every copy
-// outside the window.
+// outside the window. names are one environment's.
 func keepRemote(names []string, daily, monthly int) map[string]bool {
 	sorted := append([]string(nil), names...)
-	sort.Sort(sort.Reverse(sort.StringSlice(sorted))) // names sort by time
+	sort.SliceStable(sorted, func(i, j int) bool { return stampOf(sorted[i]).After(stampOf(sorted[j])) })
 	keep := map[string]bool{}
 	pick := func(limit int, period func(time.Time) string) {
 		seen := map[string]bool{}

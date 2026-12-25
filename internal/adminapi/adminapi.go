@@ -5,7 +5,10 @@
 package adminapi
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"sort"
 	"strconv"
@@ -263,13 +266,110 @@ func (h *Handlers) listDBConfig(c *gin.Context) {
 	})
 }
 
+// codeConfirmSwitch is the refusal of a database change that would move
+// running plugins without the caller having said it means to.
+const codeConfirmSwitch = "confirm_switch_required"
+
+// switchDelaySeconds is about how long a moved plugin takes to swap: one
+// heartbeat.
+const switchDelaySeconds = 15
+
+// refuseUnconfirmedSwitch answers a change that would move plugins to another
+// database while they run, sent without "confirm_switch": true. The plugins
+// it would move are listed, so the caller can say exactly that to whoever
+// confirms.
+func (h *Handlers) refuseUnconfirmedSwitch(c *gin.Context, plugin string) {
+	affected, err := h.switchedBy(c.Request.Context(), plugin)
+	if err != nil {
+		fail(c, err)
+		return
+	}
+	c.JSON(http.StatusBadRequest, gin.H{
+		"error": "this change moves running plugins to another database within about 15 seconds, " +
+			"and what they write from then on lands there; send \"confirm_switch\": true to go ahead",
+		"code":                  codeConfirmSwitch,
+		"affected_plugins":      affected,
+		"switch_within_seconds": switchDelaySeconds,
+	})
+}
+
+// switchedBy lists the plugins that take their DSN from plugin's entry: for
+// the default, every known plugin without a DSN of its own; for a plugin,
+// that plugin.
+func (h *Handlers) switchedBy(ctx context.Context, plugin string) ([]string, error) {
+	if plugin != store.DefaultPlugin {
+		return []string{plugin}, nil
+	}
+	names, err := h.knownPlugins(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := []string{}
+	for _, n := range names {
+		eff, err := h.store.ResolveDBConfig(ctx, n)
+		if err != nil {
+			return nil, err
+		}
+		if eff.DSNSource != n {
+			out = append(out, n)
+		}
+	}
+	return out, nil
+}
+
+// knownPlugins is every plugin registered now or with a row of its own,
+// sorted, leaving out names the store would never hold.
+func (h *Handlers) knownPlugins(ctx context.Context) ([]string, error) {
+	rows, err := h.store.ListDBConfigs(ctx)
+	if err != nil {
+		return nil, err
+	}
+	seen := map[string]bool{}
+	for _, r := range rows {
+		if r.Plugin != store.DefaultPlugin {
+			seen[r.Plugin] = true
+		}
+	}
+	for _, n := range h.reg.Names() {
+		seen[n] = true
+	}
+	out := []string{}
+	for n := range seen {
+		if store.ValidatePluginName(n) == nil && n != store.DefaultPlugin {
+			out = append(out, n)
+		}
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
+// save writes an entry. One that changes the DSN plugins are running on is
+// refused unless the body says "confirm_switch": true (see
+// refuseUnconfirmedSwitch); a save that keeps the DSN, or sets the one
+// already in use, needs nothing.
 func (h *Handlers) save(c *gin.Context) {
-	var in store.DBConfigInput
-	if err := c.ShouldBindJSON(&in); err != nil {
+	var req struct {
+		store.DBConfigInput
+		ConfirmSwitch bool `json:"confirm_switch"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid body"})
 		return
 	}
-	cfg, err := h.store.SaveDBConfig(c.Request.Context(), c.Param("plugin"), in, actor(c))
+	ctx := c.Request.Context()
+	plugin := c.Param("plugin")
+	if !req.ConfirmSwitch {
+		moves, err := h.store.SaveSwitchesDatabase(ctx, plugin, req.DBConfigInput)
+		if err != nil {
+			fail(c, err)
+			return
+		}
+		if moves {
+			h.refuseUnconfirmedSwitch(c, plugin)
+			return
+		}
+	}
+	cfg, err := h.store.SaveDBConfig(ctx, plugin, req.DBConfigInput, actor(c))
 	if err != nil {
 		fail(c, err)
 		return
@@ -277,12 +377,46 @@ func (h *Handlers) save(c *gin.Context) {
 	c.JSON(http.StatusOK, cfg)
 }
 
+// remove deletes a plugin's own entry, so it inherits the default. When that
+// moves it to another database the request must confirm, as for save:
+// "confirm_switch": true in a JSON body, or ?confirm_switch=true.
 func (h *Handlers) remove(c *gin.Context) {
-	if err := h.store.DeleteDBConfig(c.Request.Context(), c.Param("plugin"), actor(c)); err != nil {
+	ctx := c.Request.Context()
+	plugin := c.Param("plugin")
+	if !confirmedSwitch(c) {
+		moves, err := h.store.DeleteSwitchesDatabase(ctx, plugin)
+		if err != nil {
+			fail(c, err)
+			return
+		}
+		if moves {
+			h.refuseUnconfirmedSwitch(c, plugin)
+			return
+		}
+	}
+	if err := h.store.DeleteDBConfig(ctx, plugin, actor(c)); err != nil {
 		fail(c, err)
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"success": true})
+}
+
+// confirmedSwitch reads confirm_switch from the query or an optional JSON
+// body. A body that is not JSON confirms nothing.
+func confirmedSwitch(c *gin.Context) bool {
+	if v, err := strconv.ParseBool(c.Query("confirm_switch")); err == nil && v {
+		return true
+	}
+	if c.Request.Body == nil || c.Request.ContentLength == 0 {
+		return false
+	}
+	var body struct {
+		ConfirmSwitch bool `json:"confirm_switch"`
+	}
+	if err := json.NewDecoder(io.LimitReader(c.Request.Body, 4096)).Decode(&body); err != nil {
+		return false
+	}
+	return body.ConfirmSwitch
 }
 
 func (h *Handlers) history(c *gin.Context) {

@@ -94,6 +94,11 @@ export default function BackupsPanel() {
               {st?.last_error && <div className="text-danger">Last attempt failed: {st.last_error}</div>}
               <div>
                 <span className="text-muted-foreground">Schedule:</span> every {st?.interval}, newest {st?.keep} kept on this server
+                {st?.environment && (
+                  <span className="text-muted-foreground">
+                    {" "}· environment <span className="font-mono">{st.environment}</span>: only its own copies are ever pruned
+                  </span>
+                )}
               </div>
               <div className="flex flex-wrap items-center gap-2">
                 <span className="text-muted-foreground">Off-site copy:</span>
@@ -134,6 +139,11 @@ export default function BackupsPanel() {
                       <td className="px-5 py-2">
                         {when(s.created_at)}
                         <div className="font-mono text-xs text-muted-foreground">{s.name}</div>
+                        {s.legacy && (
+                          <Badge variant="outline" title="Named before snapshots carried their environment: never pruned automatically, delete it by hand when it is no longer needed">
+                            older name, kept
+                          </Badge>
+                        )}
                       </td>
                       <td className="py-2 pr-3">{size(s.size)}</td>
                       <td className="py-2 pr-3">

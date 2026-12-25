@@ -297,10 +297,17 @@ async function adminJSON<T>(method: string, path: string, body?: unknown, retrie
     // A refusal that names what is in the way says so in the message.
     const details = (out?.still_on_shared ?? out?.failing) as string[] | undefined;
     if (Array.isArray(details) && details.length > 0) msg += `: ${details.join("; ")}`;
-    throw new Error(msg);
+    const err = new Error(msg) as AdminError;
+    err.code = out?.code;
+    err.body = out;
+    throw err;
   }
   return out as T;
 }
+
+// AdminError is what adminJSON throws: the message, and Core's code and body
+// for a refusal the page can act on.
+export type AdminError = Error & { code?: string; body?: any };
 
 // The default row every plugin inherits from.
 export const DEFAULT_PLUGIN = "*";
@@ -357,6 +364,9 @@ export interface DBConfigInput {
   dsn?: string;
   pool: PoolSettings;
   note?: string;
+  // Says the caller knows the save moves running plugins to another database.
+  // Without it Core refuses such a save with confirm_switch_required.
+  confirm_switch?: boolean;
 }
 
 export interface DBConfigVersion {
@@ -396,8 +406,19 @@ export function saveDBConfig(plugin: string, input: DBConfigInput): Promise<DBCo
   return adminJSON("PUT", `/_core/admin/db-config/${enc(plugin)}`, input);
 }
 
-export function deleteDBConfig(plugin: string): Promise<void> {
-  return adminJSON("DELETE", `/_core/admin/db-config/${enc(plugin)}`);
+export function deleteDBConfig(plugin: string, confirmSwitch = false): Promise<void> {
+  const q = confirmSwitch ? "?confirm_switch=true" : "";
+  return adminJSON("DELETE", `/_core/admin/db-config/${enc(plugin)}${q}`);
+}
+
+// A save or remove that would move running plugins to another database is
+// refused until confirmed: Core answers 400 confirm_switch_required and names
+// the plugins. switchRefusal returns those names, or null for any other error.
+export function switchRefusal(e: unknown): string[] | null {
+  const err = e as AdminError;
+  if (err?.code !== "confirm_switch_required") return null;
+  const names = err.body?.affected_plugins;
+  return Array.isArray(names) ? (names as string[]) : [];
 }
 
 export function fetchDBConfigHistory(plugin: string): Promise<DBConfigVersion[]> {
@@ -835,6 +856,9 @@ export interface StoreSnapshot {
   created_at: string;
   uploaded: boolean;
   uploaded_at?: string;
+  environment?: string;
+  // A name from before names carried the environment: never pruned.
+  legacy?: boolean;
 }
 
 export interface SnapshotStatus {
@@ -846,6 +870,8 @@ export interface SnapshotStatus {
   remote?: string;
   interval: string;
   keep: number;
+  // In every snapshot's name; pruning only ever touches this environment's.
+  environment?: string;
 }
 
 export function fetchSnapshots(): Promise<{ status: SnapshotStatus; snapshots: StoreSnapshot[] }> {

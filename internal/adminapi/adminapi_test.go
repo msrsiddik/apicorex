@@ -590,3 +590,139 @@ func TestStoreSnapshotsOff(t *testing.T) {
 		t.Errorf("%d", code)
 	}
 }
+
+func (h *harness) effectiveDSN(t *testing.T, plugin string) string {
+	t.Helper()
+	eff, err := h.store.EffectiveDBConfig(context.Background(), plugin)
+	if err != nil {
+		t.Fatalf("%s: %v", plugin, err)
+	}
+	return eff.DSN
+}
+
+func wantSwitchRefusal(t *testing.T, what string, code int, out map[string]any, affected ...string) {
+	t.Helper()
+	if code != http.StatusBadRequest || out["code"] != "confirm_switch_required" {
+		t.Fatalf("%s: %d %v, want 400 confirm_switch_required", what, code, out)
+	}
+	got := fmt.Sprint(out["affected_plugins"])
+	if want := fmt.Sprint(affected); got != want {
+		t.Errorf("%s: affected %s, want %s", what, got, want)
+	}
+	if !strings.Contains(out["error"].(string), "confirm_switch") {
+		t.Errorf("%s: message does not say how to confirm: %v", what, out["error"])
+	}
+}
+
+// Changing the default's DSN moves every plugin without its own DSN on its
+// next heartbeat. The API refuses it unless the caller confirms, names the
+// plugins that would move, and writes nothing meanwhile.
+func TestDefaultDSNChangeNeedsConfirmSwitch(t *testing.T) {
+	h := newHarness(t, true, true, "schoolyze", "accounting", "own")
+	put := func(plugin string, body map[string]any) (int, map[string]any) {
+		code, out, _ := h.do(t, http.MethodPut, "/_core/admin/db-config/"+plugin, body)
+		return code, out
+	}
+	// The first DSN anywhere moves nothing: no plugin has a Core pool yet.
+	if code, out := put("*", map[string]any{"dsn_action": "set", "dsn": "postgres://u:a@h/a"}); code != http.StatusOK {
+		t.Fatalf("first default: %d %v", code, out)
+	}
+	if code, out := put("own", map[string]any{"dsn_action": "set", "dsn": "postgres://u:o@h/own", "confirm_switch": true}); code != http.StatusOK {
+		t.Fatalf("own: %d %v", code, out)
+	}
+	// A pool row of its own does not make a plugin's DSN its own.
+	if code, out := put("accounting", map[string]any{"pool": map[string]any{"max_open": 5}}); code != http.StatusOK {
+		t.Fatalf("pool only: %d %v", code, out)
+	}
+
+	code, out := put("*", map[string]any{"dsn_action": "set", "dsn": "postgres://u:b@h/b"})
+	wantSwitchRefusal(t, "default change", code, out, "accounting", "schoolyze")
+	if got := h.effectiveDSN(t, "schoolyze"); got != "postgres://u:a@h/a" {
+		t.Fatalf("a refused save was written: %s", got)
+	}
+	if v, _ := h.store.DBConfigHistory(context.Background(), "*", 10); len(v) != 1 {
+		t.Fatalf("a refused save reached history: %d versions", len(v))
+	}
+	if code, out := put("*", map[string]any{"dsn_action": "set", "dsn": "postgres://u:b@h/b", "confirm_switch": false}); code != http.StatusBadRequest {
+		t.Fatalf("confirm_switch false: %d %v", code, out)
+	}
+
+	if code, out := put("*", map[string]any{"dsn_action": "set", "dsn": "postgres://u:b@h/b", "confirm_switch": true}); code != http.StatusOK {
+		t.Fatalf("confirmed: %d %v", code, out)
+	}
+	if got := h.effectiveDSN(t, "schoolyze"); got != "postgres://u:b@h/b" {
+		t.Fatalf("confirmed save not applied: %s", got)
+	}
+	if got := h.effectiveDSN(t, "own"); got != "postgres://u:o@h/own" {
+		t.Fatalf("a plugin with its own DSN moved: %s", got)
+	}
+
+	// The same DSN again, or only the pool: nothing moves, nothing to confirm.
+	if code, out := put("*", map[string]any{"dsn_action": "set", "dsn": " postgres://u:b@h/b "}); code != http.StatusOK {
+		t.Fatalf("same value: %d %v", code, out)
+	}
+	if code, out := put("*", map[string]any{"dsn_action": "keep", "pool": map[string]any{"max_open": 30}}); code != http.StatusOK {
+		t.Fatalf("keep: %d %v", code, out)
+	}
+
+	// History and rollback work as before; a rollback is not gated.
+	v, _ := h.store.DBConfigHistory(context.Background(), "*", 10)
+	if len(v) != 4 {
+		t.Fatalf("history: %d versions, want 4", len(v))
+	}
+	if code, _, body := h.do(t, http.MethodPost, "/_core/admin/db-config/*/rollback", map[string]any{"version": v[len(v)-1].Version}); code != http.StatusOK {
+		t.Fatalf("rollback: %d %s", code, body)
+	}
+	if got := h.effectiveDSN(t, "schoolyze"); got != "postgres://u:a@h/a" {
+		t.Fatalf("rollback: %s", got)
+	}
+}
+
+// A plugin's own DSN: changing it, inheriting instead, or removing the
+// override moves that plugin alone, and each needs the confirmation.
+func TestPluginDSNChangeAndRemoveNeedConfirmSwitch(t *testing.T) {
+	h := newHarness(t, true, true, "schoolyze", "accounting")
+	h.do(t, http.MethodPut, "/_core/admin/db-config/*", map[string]any{"dsn_action": "set", "dsn": "postgres://u:d@h/d"})
+
+	// Setting the DSN it already runs on, as its own: no move.
+	if code, out, _ := h.do(t, http.MethodPut, "/_core/admin/db-config/schoolyze", map[string]any{"dsn_action": "set", "dsn": "postgres://u:d@h/d"}); code != http.StatusOK {
+		t.Fatalf("same as inherited: %d %v", code, out)
+	}
+	// Removing that override moves nothing either.
+	if code, out, _ := h.do(t, http.MethodDelete, "/_core/admin/db-config/schoolyze", nil); code != http.StatusOK {
+		t.Fatalf("remove, same database: %d %v", code, out)
+	}
+
+	code, out, _ := h.do(t, http.MethodPut, "/_core/admin/db-config/schoolyze", map[string]any{"dsn_action": "set", "dsn": "postgres://u:s@h/s"})
+	wantSwitchRefusal(t, "plugin set", code, out, "schoolyze")
+	if code, out, _ := h.do(t, http.MethodPut, "/_core/admin/db-config/schoolyze", map[string]any{"dsn_action": "set", "dsn": "postgres://u:s@h/s", "confirm_switch": true}); code != http.StatusOK {
+		t.Fatalf("plugin set confirmed: %d %v", code, out)
+	}
+
+	code, out, _ = h.do(t, http.MethodPut, "/_core/admin/db-config/schoolyze", map[string]any{"dsn_action": "inherit"})
+	wantSwitchRefusal(t, "inherit", code, out, "schoolyze")
+
+	code, out, _ = h.do(t, http.MethodDelete, "/_core/admin/db-config/schoolyze", nil)
+	wantSwitchRefusal(t, "remove", code, out, "schoolyze")
+	if got := h.effectiveDSN(t, "schoolyze"); got != "postgres://u:s@h/s" {
+		t.Fatalf("a refused remove was applied: %s", got)
+	}
+	if code, out, _ := h.do(t, http.MethodDelete, "/_core/admin/db-config/schoolyze?confirm_switch=true", nil); code != http.StatusOK {
+		t.Fatalf("remove confirmed by query: %d %v", code, out)
+	}
+	if got := h.effectiveDSN(t, "schoolyze"); got != "postgres://u:d@h/d" {
+		t.Fatalf("remove not applied: %s", got)
+	}
+
+	// Confirmed in a JSON body works the same.
+	h.do(t, http.MethodPut, "/_core/admin/db-config/accounting", map[string]any{"dsn_action": "set", "dsn": "postgres://u:x@h/x", "confirm_switch": true})
+	if code, out, _ := h.do(t, http.MethodDelete, "/_core/admin/db-config/accounting", map[string]any{"confirm_switch": true}); code != http.StatusOK {
+		t.Fatalf("remove confirmed in body: %d %v", code, out)
+	}
+
+	// A pool-only override comes off without a confirmation.
+	h.do(t, http.MethodPut, "/_core/admin/db-config/accounting", map[string]any{"pool": map[string]any{"max_open": 4}})
+	if code, out, _ := h.do(t, http.MethodDelete, "/_core/admin/db-config/accounting", nil); code != http.StatusOK {
+		t.Fatalf("pool-only remove: %d %v", code, out)
+	}
+}
