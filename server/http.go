@@ -7,8 +7,6 @@ package server
 
 import (
 	"context"
-	"fmt"
-	"html/template"
 	"log"
 	"net/http"
 	"os"
@@ -160,6 +158,8 @@ func NewHTTP(
 		c.Data(http.StatusOK, "text/html; charset=utf-8", secheaders.AddNonce(scalarHTML("ApiCoreX", "/docs/openapi.json"), secheaders.Nonce(c)))
 	})
 
+	engine.GET(scalarPath, serveScalar)
+
 	// gateway dashboard — embedded Next.js SPA. The static assets are public;
 	// the SPA itself gates on APICOREX_SECRET via its own login screen, and
 	// its write actions are session-token gated (see controlplane admin routes).
@@ -271,29 +271,6 @@ func NewHTTP(
 			Handler: engine,
 		},
 	}
-}
-
-// scalarHTML returns a minimal Scalar UI page that loads the given specURL.
-func scalarHTML(title, specURL string) []byte {
-	const tpl = `<!doctype html>
-<html>
-<head>
-	<title>{{.Title}} - Scalar</title>
-	<meta charset="utf-8"/>
-	<meta name="viewport" content="width=device-width, initial-scale=1"/>
-</head>
-<body>
-<script id="api-reference" data-url="{{.SpecURL}}"></script>
-<script src="https://cdn.jsdelivr.net/npm/@scalar/api-reference"></script>
-</body>
-</html>`
-
-	t := template.Must(template.New("scalar").Parse(tpl))
-	var buf strings.Builder
-	if err := t.Execute(&buf, struct{ Title, SpecURL string }{title, specURL}); err != nil {
-		return []byte(fmt.Sprintf("template error: %v", err))
-	}
-	return []byte(buf.String())
 }
 
 // Start runs the server until it is shut down (blocking).
