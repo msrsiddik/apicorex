@@ -17,11 +17,19 @@ const DefaultPlugin = "*"
 // Built-in pool settings, for a field neither the plugin's row nor the default
 // row sets. Deliberately modest: a plugin that needs more says so, and the
 // dashboard shows the total against what Postgres allows.
+//
+// Max idle has no number of its own: unset, it is max open. An idle cap below
+// max open makes a busy plugin close connections at every lull and open them
+// again at the next burst — at 50 schools (scale check 2026-12-25) 25 open /
+// 5 idle opened 11,827 connections in a run where 25/25 opened 835. Idle
+// connections still close after builtinConnMaxIdleTime, and max open is what
+// counts against Postgres either way.
 const (
 	builtinMaxOpen         = 10
-	builtinMaxIdle         = 2
 	builtinConnMaxLifetime = 30 * time.Minute
 	builtinConnMaxIdleTime = 5 * time.Minute
+
+	idleAsOpen = -1
 )
 
 // Limits on what a save may set. Wide enough for any real pool, narrow enough
@@ -547,7 +555,10 @@ func (s *Store) resolve(ctx context.Context, plugin string) (eff EffectiveDBConf
 		return builtin
 	}
 	eff.MaxOpen = pick(own.pool.MaxOpen, def.pool.MaxOpen, builtinMaxOpen)
-	eff.MaxIdle = pick(own.pool.MaxIdle, def.pool.MaxIdle, builtinMaxIdle)
+	eff.MaxIdle = pick(own.pool.MaxIdle, def.pool.MaxIdle, idleAsOpen)
+	if eff.MaxIdle == idleAsOpen {
+		eff.MaxIdle = eff.MaxOpen
+	}
 	eff.ConnMaxLifetime = time.Duration(pick(own.pool.ConnMaxLifetimeSec, def.pool.ConnMaxLifetimeSec, int(builtinConnMaxLifetime.Seconds()))) * time.Second
 	eff.ConnMaxIdleTime = time.Duration(pick(own.pool.ConnMaxIdleSec, def.pool.ConnMaxIdleSec, int(builtinConnMaxIdleTime.Seconds()))) * time.Second
 	eff.Version = max(ownVer, defVer)

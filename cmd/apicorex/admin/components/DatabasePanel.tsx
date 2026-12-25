@@ -146,7 +146,7 @@ export default function DatabasePanel() {
                   {defaultRow?.has_dsn ? defaultRow.dsn_display : "no connection string set"}
                 </span>
                 <span className="text-xs text-muted-foreground">
-                  {defaultRow ? poolSummary(defaultRow.pool) : "built-in pool: open 10 · idle 2 · life 30m · idle-time 5m"}
+                  {defaultRow ? poolSummary(defaultRow.pool) : "built-in pool: open 10 · idle = open · life 30m · idle-time 5m"}
                 </span>
               </div>
               <div className="flex gap-2">

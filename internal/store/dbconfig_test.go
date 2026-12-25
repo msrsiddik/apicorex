@@ -297,3 +297,27 @@ func TestResolveWithoutMasterKeyStillReportsPool(t *testing.T) {
 		t.Fatalf("opened a DSN without the key: %v", err)
 	}
 }
+
+// Max idle set nowhere is max open, whatever max open turns out to be: a
+// lower idle cap only closes connections at a lull to open them again.
+func TestMaxIdleUnsetFollowsMaxOpen(t *testing.T) {
+	s := openTest(t, testKey(t))
+	ctx := context.Background()
+	mustSave(t, s, DefaultPlugin, DBConfigInput{DSNAction: DSNSet, DSN: "postgres://a:a@h/db"})
+	mustSave(t, s, "edukorno", DBConfigInput{Pool: PoolSettings{MaxOpen: ip(25)}})
+	mustSave(t, s, "quiet", DBConfigInput{Pool: PoolSettings{MaxOpen: ip(25), MaxIdle: ip(0)}})
+
+	for plugin, want := range map[string][2]int{
+		"identity": {builtinMaxOpen, builtinMaxOpen}, // nothing set: the built-in open, and idle with it
+		"edukorno": {25, 25},
+		"quiet":    {25, 0}, // an explicit 0 stays 0
+	} {
+		eff, err := s.EffectiveDBConfig(ctx, plugin)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if eff.MaxOpen != want[0] || eff.MaxIdle != want[1] {
+			t.Errorf("%s: open %d idle %d, want %d and %d", plugin, eff.MaxOpen, eff.MaxIdle, want[0], want[1])
+		}
+	}
+}

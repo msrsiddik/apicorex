@@ -158,7 +158,7 @@ POST {CORE_URL}/_core/config/db
 ```json
 {
   "dsn": "postgres://user:pass@host:5432/db?sslmode=disable",
-  "max_open": 10, "max_idle": 2,
+  "max_open": 10, "max_idle": 10,
   "conn_max_lifetime_s": 1800, "conn_max_idle_s": 300,
   "version": 7
 }
