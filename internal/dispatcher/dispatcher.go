@@ -577,7 +577,7 @@ func (d *Dispatcher) Dispatch(c *gin.Context) {
 	// Layer 3: bulkhead
 	if err := d.bh.Acquire(entry.pluginID); err != nil {
 		protection.RequestsRejected.WithLabelValues(plugin, "bulkhead").Inc()
-		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "plugin busy"})
+		refuseBusy(c)
 		return
 	}
 	defer d.bh.Release(entry.pluginID)
