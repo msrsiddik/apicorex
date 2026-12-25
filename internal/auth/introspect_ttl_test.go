@@ -6,19 +6,21 @@ import (
 )
 
 // A device waiting for approval is asked about again within seconds, so it
-// gets its records soon after another device lets it in; everyone else is
-// kept for cacheTTL.
+// gets its records soon after another device lets it in, and so is a closed
+// place, which opens once it is paid; everyone else is kept for cacheTTL.
 func TestPendingAccountIsCachedBriefly(t *testing.T) {
 	for name, c := range map[string]struct {
 		id   *Identity
+		err  error
 		want time.Duration
 	}{
-		"waiting account":  {&Identity{UserType: "account", AccountID: "ac_1"}, pendingTTL},
-		"approved account": {&Identity{UserType: "account", AccountID: "ac_1", AccountApproved: true}, cacheTTL},
-		"staff":            {&Identity{UserType: "tenant_user", UserID: "u_1"}, cacheTTL},
-		"refused":          {nil, cacheTTL},
+		"waiting account":  {&Identity{UserType: "account", AccountID: "ac_1"}, nil, pendingTTL},
+		"approved account": {&Identity{UserType: "account", AccountID: "ac_1", AccountApproved: true}, nil, cacheTTL},
+		"staff":            {&Identity{UserType: "tenant_user", UserID: "u_1"}, nil, cacheTTL},
+		"refused":          {nil, ErrInvalidToken, cacheTTL},
+		"a closed place":   {nil, &PlaceClosedError{}, pendingTTL},
 	} {
-		if got := ttlFor(c.id); got != c.want {
+		if got := ttlFor(c.id, c.err); got != c.want {
 			t.Errorf("%s: %v, want %v", name, got, c.want)
 		}
 	}

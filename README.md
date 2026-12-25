@@ -201,8 +201,11 @@ A 401 from Core has a `code`. `invalid_token` and `membership_revoked` are
 Identity's word that the session is over. `place_closed` is its word that the
 token is good but its place is closed for an unpaid plan, with `closed_at` and,
 for someone who may see to the plan, `renew_url`, each when known; the same
-token works again within half a minute of the payment, and until then opens
-only the two sign-out calls. `not_signed_in` and `unknown_token`
+token works again within seconds of the payment, and until then opens only the
+two sign-out calls and, in the browser session of someone who may renew the
+plan, the one page Identity names for it (`SCHOOL_PLAN_URL` there), with
+`X-ApiCoreX-Place-Closed: 1` and leave to see the plan (`billing:view`) and
+nothing else. `not_signed_in` and `unknown_token`
 say only that Core was given no token, or none it knows. When Identity cannot
 be asked, or refuses Core's own call, the answer is 503. That holds on a public
 route too, for a request that carries a session: a panel that shares its

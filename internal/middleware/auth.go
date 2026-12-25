@@ -166,6 +166,10 @@ func AuthWithLogin(introspector *auth.Introspector, loginURL string) gin.Handler
 		}
 		if closed != nil && signsOut(c.Request) {
 			id, err = closed.SignOutIdentity(), nil
+		} else if closed != nil {
+			if page := closed.PlanPageIdentity(c.Request); page != nil {
+				id, err = page, nil
+			}
 		}
 		switch {
 		case err != nil && closed != nil:
@@ -262,6 +266,13 @@ func OptionalAuth(introspector *auth.Introspector) gin.HandlerFunc {
 		if errors.Is(err, auth.ErrUnavailable) && !pagePart(c.Request) {
 			authUnavailable(c)
 			return
+		}
+		// The plan page of a closed place, for whoever may renew it. A panel
+		// under a public prefix comes this way, not through AuthWithLogin.
+		if closed := auth.PlaceClosed(err); closed != nil {
+			if page := closed.PlanPageIdentity(c.Request); page != nil {
+				id, err = page, nil
+			}
 		}
 		// A device-bound token without its proof stays anonymous.
 		if err == nil && id.CnfJKT == "" {

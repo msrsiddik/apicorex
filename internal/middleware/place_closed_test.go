@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/msrsiddik/apicorex/internal/auth"
@@ -46,7 +47,7 @@ func TestPlaceClosed(t *testing.T) {
 		}
 		w.WriteHeader(http.StatusUnauthorized)
 		w.Write([]byte(map[string]string{ //nolint:errcheck
-			auth.HashToken(owner): `{"error":"invalid token","code":"place_closed","closed_at":"2027-01-15T06:00:00Z","renew_url":"https://web.example.test/login?closed=1","user_id":"u_1"}`,
+			auth.HashToken(owner): `{"error":"invalid token","code":"place_closed","closed_at":"2027-01-15T06:00:00Z","renew_url":"https://web.example.test/school/plan","user_id":"u_1"}`,
 			auth.HashToken(staff): `{"error":"invalid token","code":"place_closed","user_id":"u_2"}`,
 			auth.HashToken(bound): `{"error":"invalid token","code":"place_closed","closed_at":"2027-01-15T06:00:00Z","user_id":"u_3","cnf_jkt":"` + thumb + `"}`,
 			// A code this Core does not know is the refusal it always was.
@@ -94,7 +95,7 @@ func TestPlaceClosed(t *testing.T) {
 		}
 	}
 	const (
-		full    = `{"closed_at":"2027-01-15T06:00:00Z","code":"place_closed","error":"invalid token","renew_url":"https://web.example.test/login?closed=1"}`
+		full    = `{"closed_at":"2027-01-15T06:00:00Z","code":"place_closed","error":"invalid token","renew_url":"https://web.example.test/school/plan"}`
 		dated   = `{"closed_at":"2027-01-15T06:00:00Z","code":"place_closed","error":"invalid token"}`
 		bare    = `{"code":"place_closed","error":"invalid token"}`
 		invalid = `{"code":"invalid_token","error":"invalid token"}`
@@ -164,5 +165,93 @@ func TestPlaceClosed(t *testing.T) {
 	r = rig()
 	if w := do("GET", "/x", bearer(owner)); w.Code != http.StatusOK || seen.Get(HeaderTenantID) != "t_1" {
 		t.Errorf("after the payment: %d %s", w.Code, w.Body)
+	}
+}
+
+// The plan page of a closed place opens to whoever Identity says may renew it,
+// with their place and leave to see its plan and nothing more; not one other
+// path does, however it is written.
+func TestPlaceClosedPlanPage(t *testing.T) {
+	gin.SetMode(gin.ReleaseMode)
+	const renew = `"renew":{"path":"/school/plan","tenant_id":"t_1","tenant_slug":"acme","tenant_name":"Acme","edition":"school","schema_name":"tenant_acme"}`
+	const owner, staff, phone = "zdt_owner", "zdt_staff", "zdt_phone"
+	var open atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var in struct {
+			TokenHash string `json:"token_hash"`
+		}
+		json.NewDecoder(r.Body).Decode(&in) //nolint:errcheck
+		if open.Load() {
+			json.NewEncoder(w).Encode(auth.Identity{TenantID: "t_1", UserID: "u_1", UserType: "tenant_user", Permissions: []string{"*"}}) //nolint:errcheck
+			return
+		}
+		w.WriteHeader(http.StatusUnauthorized)
+		w.Write([]byte(map[string]string{ //nolint:errcheck
+			auth.HashToken(owner): `{"error":"invalid token","code":"place_closed","user_id":"u_1",` + renew + `}`,
+			auth.HashToken(staff): `{"error":"invalid token","code":"place_closed","user_id":"u_2"}`,
+			// Identity gives a phone's token none; were it to, Core would not.
+			auth.HashToken(phone): `{"error":"invalid token","code":"place_closed","user_id":"u_1","cnf_jkt":"x",` + renew + `}`,
+		}[in.TokenHash]))
+	}))
+	defer srv.Close()
+
+	var seen http.Header
+	intro := auth.NewIntrospector(stubLookup{url: srv.URL}, "test-key")
+	capture := func(c *gin.Context) {
+		InjectTenantHeaders(c, "", "")
+		seen = c.Request.Header.Clone()
+		c.Status(http.StatusOK)
+	}
+	private, public := gin.New(), gin.New()
+	private.Use(StripSpoofedHeaders(), KeepRequestPath())
+	private.NoRoute(AuthWithLogin(intro, "/login"), capture)
+	public.Use(StripSpoofedHeaders(), KeepRequestPath())
+	public.NoRoute(OptionalAuth(intro), capture)
+	do := func(r *gin.Engine, method, target, tok string) int {
+		req := httptest.NewRequest(method, target, nil)
+		req.AddCookie(&http.Cookie{Name: TokenCookie, Value: tok})
+		req.Header.Set(HeaderPlaceClosed, "client's own")
+		seen = nil
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		return w.Code
+	}
+
+	for name, r := range map[string]*gin.Engine{"private": private, "public": public} {
+		for _, call := range []string{"GET /school/plan", "POST /school/plan", "GET /school/plan?x=1"} {
+			method, target, _ := strings.Cut(call, " ")
+			if code := do(r, method, target, owner); code != http.StatusOK || seen.Get(HeaderPlaceClosed) != "1" ||
+				seen.Get(HeaderTenantID) != "t_1" || seen.Get(HeaderTenantSlug) != "acme" || seen.Get(HeaderTenantName) != "Acme" ||
+				seen.Get(HeaderEdition) != "school" || seen.Get(HeaderTenantSchema) != "tenant_acme" || seen.Get(HeaderUserID) != "u_1" ||
+				seen.Get(HeaderUserType) != "tenant_user" || seen.Get(HeaderPermissions) != "billing:view" ||
+				seen.Get(HeaderRoles)+seen.Get(HeaderFeatures)+seen.Get(HeaderStepUpAt) != "" {
+				t.Errorf("%s %s: %d %v", name, call, code, seen)
+			}
+		}
+		for _, call := range []string{"GET /school/", "GET /school/students", "GET /school/plan/", "GET /school/plan/x", "GET /school/planx",
+			"GET /school/plan/../students", "GET /school//plan", "GET /School/plan", "GET /school/plan%2F..%2Fstudents", "DELETE /school/plan",
+			"PUT /school/plan", "POST /school/students", "GET /accounts/school/plan", "GET /plan"} {
+			method, target, _ := strings.Cut(call, " ")
+			code := do(r, method, target, owner)
+			if r == private && seen != nil || r == public && (seen == nil || seen.Get(HeaderUserID)+seen.Get(HeaderTenantID)+seen.Get(HeaderPermissions) != "") {
+				t.Errorf("%s %s: %d let through as %v", name, call, code, seen)
+			}
+		}
+		for _, tok := range []string{staff, phone} {
+			if do(r, "GET", "/school/plan", tok); seen != nil && seen.Get(HeaderUserID) != "" {
+				t.Errorf("%s: %s let in", name, tok)
+			}
+		}
+		if seen != nil && seen.Get(HeaderPlaceClosed) != "" {
+			t.Errorf("%s: a client named the place closed", name)
+		}
+	}
+
+	// Paid: open as ever, and nothing says closed. The refusal was kept a few
+	// seconds, not the half minute of other answers.
+	open.Store(true)
+	time.Sleep(3100 * time.Millisecond)
+	if code := do(private, "GET", "/school/students", owner); code != http.StatusOK || seen.Get(HeaderPermissions) != "*" || seen.Get(HeaderPlaceClosed) != "" {
+		t.Errorf("after the payment: %d %v", code, seen)
 	}
 }

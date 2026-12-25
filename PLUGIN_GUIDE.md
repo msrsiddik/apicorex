@@ -377,6 +377,7 @@ After resolving the device token (by calling Identity's `/internal/introspect`),
 | `X-ApiCoreX-Features` | Comma-separated modules the **tenant** has, as `plugin:key` |
 | `X-ApiCoreX-Request-ID` | Per-request trace ID |
 | `X-ApiCoreX-Step-Up-At` | When the session's owner last proved who they are, unix seconds — see below. Absent when there is no proof to report |
+| `X-ApiCoreX-Place-Closed` | `1` when the place is closed for an unpaid plan and this is its plan page (below). Absent otherwise |
 
 Do not confuse the last two — the whole module system rests on the difference:
 
@@ -420,8 +421,13 @@ fresh and not seen before. `Bearer zat_…` is refused.
 
 While a place is closed for an unpaid plan, its people's requests to routes
 that need a sign-in do not reach a plugin: Core answers `401 place_closed`
-itself. On a public route they are nobody. The one exception is a sign-out (`POST …/auth/logout` or `…/auth/logout-all`), which is
-sent on with the user and the token hash but no tenant, role or permission.
+itself. On a public route they are nobody. There are two exceptions. A sign-out
+(`POST …/auth/logout` or `…/auth/logout-all`) is sent on with the user and the
+token hash but no tenant, role or permission. And the plan page, the one path
+Identity names (`SCHOOL_PLAN_URL`), opens to someone who may renew the plan:
+with the tenant's headers, `X-ApiCoreX-Permissions: billing:view`, no role or
+module, and `X-ApiCoreX-Place-Closed: 1`. Draw it without the rest of the panel:
+every other path, and every call made with that session, is refused.
 
 An account reaches **only the routes whose manifest entry says
 `"accounts": true`** (and public ones). Every other route answers it

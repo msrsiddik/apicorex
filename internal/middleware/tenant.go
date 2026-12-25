@@ -67,6 +67,10 @@ const (
 	// including when someone else is using the owner's device through a PIN
 	// switch. Signed like the rest, so a client cannot claim fresh proof.
 	HeaderStepUpAt = "X-ApiCoreX-Step-Up-At"
+	// HeaderPlaceClosed is "1" when the place is closed for an unpaid plan and
+	// this person is at its plan page to renew it: the only page they get, so
+	// the plugin draws it without the rest of the panel. Absent otherwise.
+	HeaderPlaceClosed = "X-ApiCoreX-Place-Closed"
 	// HeaderForwardedHost carries the hostname the browser actually asked for.
 	//
 	// A plugin cannot otherwise know it: the proxy director overwrites Host with
@@ -189,6 +193,9 @@ func InjectTenantHeaders(c *gin.Context, schema, nav string) {
 	h.Set(HeaderTokenHash, id.TokenHash)
 	if id.StepUpAt > 0 {
 		h.Set(HeaderStepUpAt, strconv.FormatInt(id.StepUpAt, 10))
+	}
+	if id.PlaceClosed {
+		h.Set(HeaderPlaceClosed, "1")
 	}
 	if rid := c.GetHeader("X-Request-ID"); rid != "" {
 		h.Set(HeaderRequestID, rid)

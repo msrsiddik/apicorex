@@ -40,9 +40,13 @@ const cacheTTL = 30 * time.Second
 // its records.
 const pendingTTL = 3 * time.Second
 
-// ttlFor is how long an answer is kept.
-func ttlFor(id *Identity) time.Duration {
+// ttlFor is how long an answer is kept. A closed place's is short too: whoever
+// just paid should not wait half a minute for it to open.
+func ttlFor(id *Identity, err error) time.Duration {
 	if id != nil && id.UserType == "account" && !id.AccountApproved {
+		return pendingTTL
+	}
+	if PlaceClosed(err) != nil {
 		return pendingTTL
 	}
 	return cacheTTL
@@ -96,6 +100,10 @@ type Identity struct {
 	// TokenHash is the sha256 of the bearer — injected so Identity's logout /
 	// branch-switch can act on the exact token row.
 	TokenHash string `json:"-"`
+	// PlaceClosed marks a person at the plan page of a place that is closed
+	// for an unpaid plan (PlaceClosedError.PlanPageIdentity), forwarded as
+	// X-ApiCoreX-Place-Closed.
+	PlaceClosed bool `json:"-"`
 }
 
 // HashToken returns the sha256 hex digest of a raw device token — the only form
@@ -171,7 +179,7 @@ func (i *Introspector) Resolve(ctx context.Context, tokenHash, actingUserID stri
 				delete(i.cache, k)
 			}
 		}
-		i.cache[key] = cacheEntry{id: id, err: err, exp: now.Add(ttlFor(id))}
+		i.cache[key] = cacheEntry{id: id, err: err, exp: now.Add(ttlFor(id, err))}
 		i.mu.Unlock()
 	}
 	return id, err
@@ -236,13 +244,15 @@ func refusedAs(body io.Reader, tokenHash string) error {
 		RenewURL string `json:"renew_url"`
 		UserID   string `json:"user_id"`
 		CnfJKT   string `json:"cnf_jkt"`
+
+		Renew *renewalAccess `json:"renew"`
 	}
 	_ = json.NewDecoder(io.LimitReader(body, 4096)).Decode(&out)
 	switch out.Error {
 	case ErrInvalidToken.Error():
 		if out.Code == CodePlaceClosed {
 			return &PlaceClosedError{ClosedAt: out.ClosedAt, RenewURL: out.RenewURL, CnfJKT: out.CnfJKT,
-				userID: out.UserID, tokenHash: tokenHash}
+				userID: out.UserID, tokenHash: tokenHash, renew: out.Renew}
 		}
 		return ErrInvalidToken
 	case ErrMembershipRevoked.Error():
