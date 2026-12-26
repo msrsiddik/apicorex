@@ -37,7 +37,7 @@ RUN --mount=type=cache,target=/root/.cache/go-build \
     -o /out/apicorex ./cmd/apicorex
 
 # ── Runtime stage ──────────────────────────────────────────────────────────
-FROM alpine:3.20
+FROM alpine:3.25
 # rclone copies the store's snapshots off the server when STORE_BACKUP_REMOTE
 # is set (internal/snapshots).
 RUN apk add --no-cache ca-certificates wget rclone && \
