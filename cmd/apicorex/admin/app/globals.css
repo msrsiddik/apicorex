@@ -9,6 +9,9 @@
    ops surfaces feel like one system. Dark is the primary surface.
    ────────────────────────────────────────────────────────────────────── */
 :root {
+  /* The browser draws scrollbars, selects and date pickers itself: without this
+     they stay white on the dark theme. */
+  color-scheme: light;
   --radius: 0.625rem;
 
   --background: hsl(222 22% 97%);
@@ -42,6 +45,7 @@
 }
 
 .dark {
+  color-scheme: dark;
   --background: hsl(222 30% 8%);
   --foreground: hsl(214 20% 92%);
   --card: hsl(222 26% 11%);
@@ -115,6 +119,10 @@
 @layer base {
   * {
     border-color: var(--border);
+    scrollbar-width: thin;
+  }
+  html {
+    scrollbar-color: color-mix(in srgb, var(--muted-foreground) 55%, transparent) transparent;
   }
   body {
     background-color: var(--background);
