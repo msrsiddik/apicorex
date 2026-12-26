@@ -282,8 +282,25 @@ Backups:
   backup /data/manual.db`. The copy is consistent even while Core is running.
   Copy it off the server for a backup that survives losing the volume.
 
-To restore, stop Core, put the backup in place of `STORE_PATH`, and start it
-with the same `CORE_MASTER_KEY`.
+To restore, with the same `CORE_MASTER_KEY`:
+
+1. Stop Core.
+2. Delete `core.db-wal` and `core.db-shm` beside `STORE_PATH`, if they are
+   there. After a kill or a power cut they hold the last changes to the *old*
+   store, and SQLite would write them into the copy: the change you are going
+   back from would return.
+3. Put the copy in place of `STORE_PATH`, owned by uid 10001, the user Core
+   runs as.
+4. Start Core.
+
+With compose, `core-….db` in the current folder:
+
+```sh
+docker compose stop core
+docker compose run --rm --no-deps -u 0 -v "$PWD:/restore:ro" --entrypoint sh core -c \
+  'rm -f /data/core.db-wal /data/core.db-shm && cp /restore/core-….db /data/core.db && chown 10001 /data/core.db && chmod 600 /data/core.db'
+docker compose start core
+```
 
 One instance of Core per store file. Running several replicas against
 separate files would give each its own config.

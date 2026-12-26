@@ -24,7 +24,7 @@ env:
 
 jobs:
   image:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04 # by name: "latest" moves to another system by itself
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -54,7 +54,11 @@ jobs:
           echo "version=$VERSION" >>"$GITHUB_OUTPUT"
           if rev="$(docker buildx imagetools inspect "$IMAGE:$VERSION" --format '{{index .Image.Config.Labels "org.opencontainers.image.revision"}}' 2>/tmp/err)"; then
             [ "$rev" = "$GITHUB_SHA" ] || { echo "::error::$IMAGE:$VERSION is already there, built from '$rev'"; exit 1; }
-            echo "digest=$(docker buildx imagetools inspect "$IMAGE:$VERSION" --format '{{.Manifest.Digest}}')" >>"$GITHUB_OUTPUT"
+            # Asked for on its own line, so that no answer stops the job here: an
+            # empty digest would build this version a second time.
+            digest="$(docker buildx imagetools inspect "$IMAGE:$VERSION" --format '{{.Manifest.Digest}}')"
+            [[ "$digest" == sha256:* ]] || { echo "::error::$IMAGE:$VERSION is there, but the registry does not say its digest"; exit 1; }
+            echo "digest=$digest" >>"$GITHUB_OUTPUT"
           elif ! grep -qiE 'not found|manifest unknown|name unknown|denied' /tmp/err; then
             cat /tmp/err; exit 1 # the registry did not answer: do not guess
           fi
@@ -94,9 +98,11 @@ jobs:
           } >>"$GITHUB_STEP_SUMMARY"
 
       # Never fails the release. Deletes nothing until LIVE_DIGESTS is set.
+      # "shell: bash" adds pipefail: without it a clean-up that failed looks green.
       - name: Old versions
         continue-on-error: true
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           LIVE_DIGESTS: ${{ vars.LIVE_DIGESTS }}
-        run: .github/scripts/prune-images.sh "$IMAGE" 3 | tee -a "$GITHUB_STEP_SUMMARY"
+        run: .github/scripts/prune-images.sh "$IMAGE" 3 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"

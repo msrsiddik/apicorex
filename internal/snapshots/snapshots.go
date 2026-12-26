@@ -231,8 +231,10 @@ func (m *Manager) describe(name string) (Snapshot, error) {
 	return Snapshot{}, ErrNotFound
 }
 
-// Run takes a snapshot every interval until ctx ends. A failed one is logged
-// and shown on the dashboard; the next tick tries again.
+// Run takes a snapshot every interval until ctx ends, counted from this
+// environment's newest one and not from the start: a Core restarted more often
+// than the interval would otherwise never take one. A failed one is logged and
+// shown on the dashboard; the next is tried an interval later.
 func (m *Manager) Run(ctx context.Context) {
 	if m.cfg.Interval <= 0 {
 		return
@@ -240,7 +242,7 @@ func (m *Manager) Run(ctx context.Context) {
 	// Copies that never reached the remote — Drive was down, the process
 	// restarted — go up now rather than at the next snapshot.
 	go m.Upload(ctx)
-	t := time.NewTicker(m.cfg.Interval)
+	t := time.NewTimer(m.firstWait())
 	defer t.Stop()
 	for {
 		select {
@@ -250,8 +252,25 @@ func (m *Manager) Run(ctx context.Context) {
 			if _, err := m.Take(ctx); err != nil {
 				log.Printf("[snapshots] snapshot failed: %v", err)
 			}
+			t.Reset(m.cfg.Interval)
 		}
 	}
+}
+
+// firstWait is how long until this environment's newest snapshot is an
+// interval old: 0 when it already is, or when there is none.
+func (m *Manager) firstWait() time.Duration {
+	list, err := m.List()
+	if err != nil {
+		return 0 // Take meets the same error, and says so
+	}
+	for _, s := range list {
+		if m.ours(s.Name) {
+			// A time in the future is a clock put back; it holds up one interval at most.
+			return min(max(0, m.cfg.Interval-m.now().Sub(s.CreatedAt)), m.cfg.Interval)
+		}
+	}
+	return 0
 }
 
 // List returns the stored snapshots, newest first.

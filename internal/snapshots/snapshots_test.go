@@ -207,6 +207,48 @@ func TestRemoteKeepsDailyAndMonthly(t *testing.T) {
 	}
 }
 
+// A Core restarted more often than the interval still takes its snapshots:
+// the wait is counted from this environment's newest one, not from the start.
+func TestRunCatchesUpAfterARestart(t *testing.T) {
+	runs := func(m *Manager) (names []string) {
+		ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+		defer cancel()
+		m.Run(ctx)
+		m.bg.Wait()
+		list, err := m.List()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, s := range list {
+			names = append(names, s.Name)
+		}
+		return names
+	}
+	m := managerIn(t, "prod", nil, 7, 30, 12)
+	m.cfg.Interval = 24 * time.Hour
+	// Another deployment's, newer than anything here, is not this one's.
+	os.WriteFile(filepath.Join(m.cfg.Dir, "core-staging-20261010T023000Z.db"), []byte("x"), 0o600)
+	set := pinnedClock(m)
+	for _, step := range []struct {
+		at    string
+		taken int
+	}{
+		{"2026-10-10T02:30:00Z", 1}, // none yet: at once
+		{"2026-10-10T20:00:00Z", 1}, // restarted, not a day old
+		{"2026-10-11T03:00:00Z", 2}, // restarted, a day old
+		{"2026-10-11T03:00:05Z", 2},
+	} {
+		set(step.at)
+		if got := runs(m); len(got) != step.taken+1 {
+			t.Fatalf("at %s: %v, want %d of prod's", step.at, got, step.taken)
+		}
+	}
+	set("2026-10-11T02:00:00Z") // the clock was put back
+	if w := m.firstWait(); w != m.cfg.Interval {
+		t.Errorf("a snapshot from the future holds up %v, want one interval", w)
+	}
+}
+
 func TestNoRemoteNoUpload(t *testing.T) {
 	m := manager(t, fakeStore{}, nil, 7)
 	m.Upload(context.Background()) // must not panic

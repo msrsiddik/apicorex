@@ -27,7 +27,9 @@ for sha in $(git rev-list --first-parent -n 30 "$GITHUB_SHA"); do
 	*) fail "ci on $sha: $state. When it is green, run this job again" ;;
 	esac
 	# Files changed by it, a merge's too (against its first parent).
-	code="$(git diff --name-only "$sha^" "$sha" | grep -vE '\.md$|^docs/' || true)"
+	# --no-renames: code moved into docs/ is code taken away. quotePath: a name in
+	# Bangla as it is, not in quotes.
+	code="$(git -c core.quotePath=false diff --no-renames --name-only "$sha^" "$sha" | grep -vE '\.md$|^docs/' || true)"
 	[[ -z "$code" ]] || fail "ci never ran on $sha, which changes $(head -1 <<<"$code")"
 done
 fail "no ci run found in the last 30 commits"
