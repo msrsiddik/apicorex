@@ -173,6 +173,21 @@ func TestDispatcher_RemoveRoutes(t *testing.T) {
 	}
 }
 
+// The route a request matched stays that route while the request runs, though
+// another plugin leaves meanwhile and the table closes up over its place.
+func TestAMatchedRouteOutlivesTheTable(t *testing.T) {
+	d := newTestDispatcher()
+	d.AddRoutes("id1", "first", "internal", []manifest.Route{{Method: "GET", Path: "/first"}})
+	d.AddRoutes("id2", "school", "internal", []manifest.Route{{Method: "GET", Path: "/salaries", Permission: "payroll:read"}})
+	d.AddRoutes("id3", "public", "internal", []manifest.Route{{Method: "GET", Path: "/open", Public: true}})
+
+	got := d.match("GET", "/salaries")
+	d.RemoveRoutes("id1")
+	if got == nil || got.pluginID != "id2" || got.permission != "payroll:read" || got.public {
+		t.Fatalf("the matched route became %+v", got)
+	}
+}
+
 // A plugin with no tenant_rate_per_sec configured gets no per-tenant
 // sub-limiter at all — the pre-Phase-4 behavior (only the plugin-wide budget
 // applies).

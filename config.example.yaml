@@ -17,7 +17,7 @@ default:
   tenant_rate_per_sec: 0
   tenant_rate_burst: 0
   bulkhead_max: 100        # max concurrent in-flight per plugin
-  cb_threshold: 5          # failures before circuit opens
+  cb_threshold: 5          # requests in a row without an answer before the circuit opens
   cb_reset_timeout: 30s    # how long the breaker stays open
   request_timeout: 120s    # how long a plugin may take to start answering
 

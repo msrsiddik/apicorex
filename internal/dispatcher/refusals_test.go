@@ -43,7 +43,7 @@ func TestDispatch_RefusalsInABrowser(t *testing.T) {
 	}{
 		{"rate limit", answer(200), config.Limits{RatePerSec: 0.1, RateBurst: 1}, func(s *stack) { s.get("/slow/a") },
 			429, "10", "rate limit exceeded", crowded, notSaved},
-		{"breaker", answer(500), config.Limits{CBThreshold: 1, CBResetTimeout: 20 * time.Second}, func(s *stack) { s.get("/slow/a") },
+		{"breaker", http.HandlerFunc(hangUp), config.Limits{CBThreshold: 1, CBResetTimeout: 20 * time.Second}, func(s *stack) { s.get("/slow/a") },
 			503, "20", "service temporarily unavailable", down, notSaved},
 		{"maintenance", answer(200), config.Limits{}, func(s *stack) { s.d.reg.SetMaintenance("slow", "moving tables", 30*time.Second) },
 			503, "30", "plugin under maintenance", down, notSaved},

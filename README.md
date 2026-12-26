@@ -190,6 +190,12 @@ maintenance, timeout) an API client gets JSON, and a browser that accepts
 `text/html` a small page in Bangla (`internal/refusal`), with `Retry-After`
 where the wait is known.
 
+The breaker opens on silence: a plugin that cannot be reached, hangs up or runs
+past its request timeout, `CB_THRESHOLD` times in a row. An answer closes it,
+whatever its status. A plugin's own 500 or 503 says that one request failed,
+not that the plugin is down, and anybody could draw five of them from a public
+route. A caller who leaves while waiting counts neither way.
+
 A plugin that stops (a deploy, a restart) is expected back: for 10 minutes, or
 until it registers again, its routes answer 503 with `Retry-After` and the code
 `updating`, before anyone's session is looked at. They must not answer 401,

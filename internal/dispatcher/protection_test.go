@@ -94,8 +94,15 @@ func TestPerPluginBulkheadLimit(t *testing.T) {
 	}
 }
 
+// hangUp is a plugin that takes the request and closes the connection.
+func hangUp(w http.ResponseWriter, _ *http.Request) {
+	if conn, _, err := http.NewResponseController(w).Hijack(); err == nil {
+		conn.Close()
+	}
+}
+
 func TestPerPluginCircuitBreakerThreshold(t *testing.T) {
-	backend := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusInternalServerError) })
+	backend := http.HandlerFunc(hangUp)
 	s := newStack(t, backend, config.Limits{CBThreshold: 2, CBResetTimeout: time.Hour})
 	s.get("/slow/a")
 	s.get("/slow/a")
@@ -115,7 +122,7 @@ func TestPerPluginCircuitBreakerReset(t *testing.T) {
 		mu.Lock()
 		defer mu.Unlock()
 		if fail {
-			w.WriteHeader(http.StatusInternalServerError)
+			hangUp(w, r)
 			return
 		}
 		w.WriteHeader(http.StatusOK)
@@ -132,6 +139,51 @@ func TestPerPluginCircuitBreakerReset(t *testing.T) {
 	time.Sleep(80 * time.Millisecond)
 	if code := s.get("/slow/a").Code; code != http.StatusOK {
 		t.Fatalf("after the plugin's reset timeout: %d, want the probe through", code)
+	}
+}
+
+// A plugin that answers is up, whatever it says: a route anybody may call
+// that answers 503 must not close the plugin's other routes.
+func TestAnAnswerNeverOpensTheBreaker(t *testing.T) {
+	backend := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/slow/off":
+			w.WriteHeader(http.StatusServiceUnavailable)
+		case "/slow/bug":
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+	})
+	s := newStack(t, backend, config.Limits{CBThreshold: 2, CBResetTimeout: time.Hour})
+	for range 5 {
+		s.get("/slow/off")
+		s.get("/slow/bug")
+	}
+	if code := s.get("/slow/ok").Code; code != http.StatusOK {
+		t.Fatalf("after ten 5xx answers: %d, want the plugin still reached", code)
+	}
+}
+
+// Silence opens it: a request timeout like a cut connection. A caller who
+// hung up while waiting is not the plugin's silence.
+func TestSilenceOpensTheBreakerAndACallerLeavingDoesNot(t *testing.T) {
+	backend := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/slow/hang" {
+			<-r.Context().Done()
+		}
+	})
+	s := newStack(t, backend, config.Limits{CBThreshold: 2, CBResetTimeout: time.Hour, RequestTimeout: 100 * time.Millisecond})
+	for range 4 {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+		s.engine.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/slow/hang", nil).WithContext(ctx))
+		cancel()
+	}
+	if st := s.d.ProtectionStatus("slow-1").CircuitState; st != "closed" {
+		t.Fatalf("after callers left: breaker %s", st)
+	}
+	s.get("/slow/hang")
+	s.get("/slow/hang")
+	if st := s.d.ProtectionStatus("slow-1").CircuitState; st != "open" {
+		t.Fatalf("after two timeouts: breaker %s", st)
 	}
 }
 

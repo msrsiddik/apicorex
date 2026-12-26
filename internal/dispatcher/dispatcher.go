@@ -157,6 +157,9 @@ func (d *Dispatcher) ProxyFor(target *url.URL) *httputil.ReverseProxy {
 			return nil
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			if rec, ok := w.(*statusRecorder); ok {
+				rec.noAnswer = err
+			}
 			if errors.Is(context.Cause(r.Context()), errUpstreamTimeout) {
 				log.Printf("[proxy] %s %s: %v", r.Method, r.URL.Path, errUpstreamTimeout)
 				refusal.Write(w, r, nonceOf(w), http.StatusGatewayTimeout, 0, gin.H{"error": "plugin did not answer in time"}, refusal.Slow)
@@ -389,7 +392,9 @@ func (d *Dispatcher) dropState(pluginID string) {
 }
 
 func (d *Dispatcher) removeRoutes(pluginID string) {
-	filtered := d.routes[:0]
+	// A new slice, not d.routes[:0]: compacting in place would rewrite the
+	// array under anyone still reading the old one.
+	filtered := make([]routeEntry, 0, len(d.routes))
 	for _, r := range d.routes {
 		if r.pluginID != pluginID {
 			filtered = append(filtered, r)
@@ -398,13 +403,18 @@ func (d *Dispatcher) removeRoutes(pluginID string) {
 	d.routes = filtered
 }
 
+// match returns a copy of the route that answers, or nil. A copy, because the
+// caller goes on using it after the lock is gone: a pointer into the table
+// could become another route, with another permission, half-way through a
+// request when a plugin registers or leaves.
 func (d *Dispatcher) match(method, path string) *routeEntry {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
 	for i := range d.routes {
 		r := &d.routes[i]
 		if methodMatch(r.method, method) && r.pattern == path && d.answered(r) {
-			return r
+			found := *r
+			return &found
 		}
 	}
 	for i := range d.routes {
@@ -414,11 +424,13 @@ func (d *Dispatcher) match(method, path string) *routeEntry {
 		}
 		// gin-style :param segments match any single segment
 		if patternMatch(r.pattern, path) {
-			return r
+			found := *r
+			return &found
 		}
 		prefix := strings.TrimSuffix(r.pattern, "/*")
 		if prefix != r.pattern && strings.HasPrefix(path, prefix) {
-			return r
+			found := *r
+			return &found
 		}
 	}
 	return nil
@@ -708,10 +720,16 @@ func (d *Dispatcher) Dispatch(c *gin.Context) {
 	span.SetAttributes(attribute.Int("http.status_code", rec.status))
 
 	duration := time.Since(start)
-	if rec.status >= 500 {
-		d.cb.RecordFailure(entry.pluginID)
-	} else {
+	// The breaker counts silence, not the status. A plugin that answers 503 —
+	// a feature switched off, a provider that is down — is up, and those
+	// answers can be drawn from its public routes by anybody: counted, five of
+	// them would shut the whole plugin for everyone. A caller who hung up says
+	// nothing about the plugin either way.
+	switch {
+	case rec.noAnswer == nil:
 		d.cb.RecordSuccess(entry.pluginID)
+	case c.Request.Context().Err() == nil:
+		d.cb.RecordFailure(entry.pluginID)
 	}
 	protection.CircuitBreakerState.WithLabelValues(plugin).Set(d.cb.StateMetric(entry.pluginID))
 
@@ -735,6 +753,10 @@ type statusRecorder struct {
 	// nonce is the response's CSP nonce, for the page ProxyFor's error handler
 	// writes when the plugin gave no answer.
 	nonce string
+	// noAnswer is why the plugin gave no answer: it could not be reached, hung
+	// up, or ran past its request timeout. Nil when it answered, whatever the
+	// status.
+	noAnswer error
 }
 
 func (r *statusRecorder) WriteHeader(code int) {
