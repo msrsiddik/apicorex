@@ -1,0 +1,70 @@
+# Checks every push and pull request to develop: go vet, the full tests, and a
+# scan for committed secrets. Nothing is built or published here (release.yml).
+# This repo is public, so its minutes are free. No secret is needed: every Go module it uses is public.
+# A change to documents alone does not run it; release.yml knows that.
+name: ci
+
+on:
+  push:
+    branches: [develop]
+    paths-ignore: ["**.md", "docs/**"]
+  pull_request:
+    branches: [develop]
+    paths-ignore: ["**.md", "docs/**"]
+
+permissions:
+  contents: read
+
+# A newer push ends the run of the one before it.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      GOWORK: "off"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # the secret scan reads the whole history
+          persist-credentials: false
+
+      - name: No secret in the history
+        run: docker run --rm -v "$PWD:/repo:ro" zricethezav/gitleaks:v8.30.1 git --no-banner --redact /repo
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27.x" # the Dockerfile's
+          cache: true
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: |
+            cmd/apicorex/admin/package-lock.json
+
+      # Dashboard: a static export the binary embeds, so the Go build needs it.
+      # Built only when its sources changed.
+      - id: ui
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: cmd/apicorex/admin/out
+          key: ui-${{ hashFiles('cmd/apicorex/admin/**', '!cmd/apicorex/admin/out/**', '!cmd/apicorex/admin/node_modules/**') }}
+      - name: Dashboard
+        if: steps.ui.outputs.cache-hit != 'true'
+        working-directory: cmd/apicorex/admin
+        run: npm ci --no-audit --no-fund && npm run build
+
+      - run: go vet ./...
+
+      - name: Tests
+        run: go test -count=1 -timeout 15m ./...
+
+      # Only tells: a hole found today in a library must not stop a fix.
+      - name: Known holes in the libraries
+        continue-on-error: true
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...

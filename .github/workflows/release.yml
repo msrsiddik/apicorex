@@ -1,0 +1,102 @@
+# A launch tag (edukorno-YYYY.MM.N) on a tested commit of develop becomes one
+# linux/amd64 image on GHCR. The same digest goes to staging and then to
+# production; nothing is built on a server. See edukorno-server, docs/ci-cd.md.
+#
+# The five service repos have this same file; only IMAGE differs. A tag runs the
+# file as it is in the tagged commit.
+name: release
+
+on:
+  push:
+    tags: ["edukorno-20[0-9][0-9].[0-9][0-9].*"]
+
+permissions:
+  contents: read
+  actions: read # was ci green for this commit
+  packages: write
+
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/msrsiddik/apicorex
+
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: The tag, its commit and its tests
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: .github/scripts/release-check.sh
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      # A version is built once. Run again, the job keeps what is there; the
+      # same version from another commit is an error.
+      - id: there
+        name: Published before?
+        run: |
+          VERSION="${GITHUB_REF_NAME#edukorno-}"
+          echo "version=$VERSION" >>"$GITHUB_OUTPUT"
+          if rev="$(docker buildx imagetools inspect "$IMAGE:$VERSION" --format '{{index .Image.Config.Labels "org.opencontainers.image.revision"}}' 2>/tmp/err)"; then
+            [ "$rev" = "$GITHUB_SHA" ] || { echo "::error::$IMAGE:$VERSION is already there, built from '$rev'"; exit 1; }
+            echo "digest=$(docker buildx imagetools inspect "$IMAGE:$VERSION" --format '{{.Manifest.Digest}}')" >>"$GITHUB_OUTPUT"
+          elif ! grep -qiE 'not found|manifest unknown|name unknown|denied' /tmp/err; then
+            cat /tmp/err; exit 1 # the registry did not answer: do not guess
+          fi
+
+      # One plain image and no attestations beside it, so a version on GHCR is
+      # one entry and the clean-up below cannot take half of one.
+      - id: build
+        if: steps.there.outputs.digest == ''
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64
+          pull: true
+          push: true
+          provenance: false
+          sbom: false
+          tags: |
+            ${{ env.IMAGE }}:${{ steps.there.outputs.version }}
+            ${{ env.IMAGE }}:sha-${{ github.sha }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ steps.there.outputs.version }}
+
+      - name: Digest
+        env:
+          DIGEST: ${{ steps.there.outputs.digest || steps.build.outputs.digest }}
+          VERSION: ${{ steps.there.outputs.version }}
+        run: |
+          size="$(docker buildx imagetools inspect "$IMAGE@$DIGEST" --raw | jq '([.layers[].size] + [.config.size]) | add / 1e6 | round')"
+          {
+            echo "### $IMAGE:$VERSION"
+            echo
+            echo "| Digest | Commit | Compressed |"
+            echo "|---|---|---|"
+            echo "| \`$DIGEST\` | \`$GITHUB_SHA\` | $size MB |"
+          } >>"$GITHUB_STEP_SUMMARY"
+
+      # Never fails the release. Deletes nothing until LIVE_DIGESTS is set.
+      - name: Old versions
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LIVE_DIGESTS: ${{ vars.LIVE_DIGESTS }}
+        run: .github/scripts/prune-images.sh "$IMAGE" 3 | tee -a "$GITHUB_STEP_SUMMARY"
