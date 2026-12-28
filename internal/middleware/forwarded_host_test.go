@@ -54,7 +54,7 @@ func TestStripSpoofedHeaders_AnyWithThePrefix(t *testing.T) {
 	req.Header.Set("X-Acting-User", "u_1")
 	req.Header.Set("Accept", "text/html")
 	r.ServeHTTP(httptest.NewRecorder(), req)
-	if len(left) != 2 {
-		t.Fatalf("left = %v, want only X-Acting-User and Accept", left)
+	if len(left) != 1 {
+		t.Fatalf("left = %v, want only Accept", left)
 	}
 }

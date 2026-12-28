@@ -11,10 +11,12 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/msrsiddik/apicorex/internal/appversion"
 	"github.com/msrsiddik/apicorex/internal/auth"
+	"github.com/msrsiddik/apicorex/internal/bodylimit"
 	"github.com/msrsiddik/apicorex/internal/clientaddr"
 	"github.com/msrsiddik/apicorex/internal/controlplane"
 	"github.com/msrsiddik/apicorex/internal/dispatcher"
@@ -66,6 +68,26 @@ func NewHTTP(
 		addrs = &clientaddr.Resolver{}
 	}
 	engine.Use(addrs.Resolve())
+	// Core's own endpoints, before any of them is mounted; what is proxied has
+	// its limit further down, once the caller is known.
+	//
+	// The body is buffered, not streamed (it is not a file upload), so the
+	// limit is also how much memory one unauthenticated connection can hold
+	// here until the read deadline. Every own request is small JSON or none —
+	// registration sends only {base_url, api_key} and Core then pulls the
+	// manifest from the plugin itself, the CSP report self-limits to 16 KB,
+	// the admin and config writes are a handful of fields. So the limit is
+	// the small Anonymous one (256 KB). It used to be bodylimit.Own (8 MB) on
+	// the mistaken belief that registration carried the OpenAPI document;
+	// that let 40 connections to /health or /_core/csp-report hold ~320 MB of
+	// a 512 MB container (reviewer's TestZZOwnBody), reachable without signing
+	// in and before the flood guard.
+	ownBody := bodylimit.Middleware(func(*gin.Context) bodylimit.Limit { return bodylimit.Anonymous })
+	engine.Use(func(c *gin.Context) {
+		if coreOwnPath(c.Request.URL.Path) {
+			ownBody(c)
+		}
+	})
 	if flood == nil {
 		flood = floodguard.New(floodguard.Defaults)
 	}
@@ -259,6 +281,9 @@ func NewHTTP(
 	// compare against until auth has run. See requireHostTenant.
 	engine.Use(requireHostTenant())
 
+	// Last: a request that is refused above never has its body read.
+	engine.Use(bodylimit.Middleware(bodyLimitFor))
+
 	engine.NoRoute(disp.Dispatch)
 
 	log.Printf("[http] configured with Scalar UI at /docs")
@@ -269,6 +294,14 @@ func NewHTTP(
 		httpSrv: &http.Server{
 			Addr:    addr,
 			Handler: engine,
+			// A caller that never finishes its headers holds a connection for
+			// nothing. The body has its own time (internal/bodylimit), and an
+			// answer has none: a download or an event stream runs on.
+			ReadHeaderTimeout: 10 * time.Second,
+			// Longer than the proxies in front keep an idle connection (Caddy
+			// two minutes, cloudflared 90 seconds), so that they close it and
+			// never send a request into one closing here.
+			IdleTimeout: 3 * time.Minute,
 		},
 	}
 }
@@ -285,6 +318,20 @@ func (s *HTTPServer) Start(_ context.Context) error {
 // Shutdown gracefully stops the server.
 func (s *HTTPServer) Shutdown(ctx context.Context) error {
 	return s.httpSrv.Shutdown(ctx)
+}
+
+// bodyLimitFor picks the limit for a request on its way to a plugin.
+func bodyLimitFor(c *gin.Context) bodylimit.Limit {
+	id := middleware.IdentityFrom(c)
+	switch {
+	case id == nil:
+		return bodylimit.Anonymous
+	case !bodylimit.IsUpload(c.Request):
+		return bodylimit.SignedIn
+	case id.UserType == middleware.UserTypePlatformAdmin:
+		return bodylimit.Operator
+	}
+	return bodylimit.Upload
 }
 
 // coreOwnPath is a path Core answers itself rather than proxying.

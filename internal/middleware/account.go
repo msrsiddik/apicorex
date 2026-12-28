@@ -41,6 +41,9 @@ const (
 // UserTypeAccount is an account's X-ApiCoreX-User-Type.
 const UserTypeAccount = "account"
 
+// UserTypePlatformAdmin is a platform administrator's.
+const UserTypePlatformAdmin = "platform_admin"
+
 // accountSessionsPath is Identity's account sign-out route.
 const accountSessionsPath = "/accounts/sessions"
 
@@ -94,7 +97,7 @@ func resolveAccount(c *gin.Context, introspector *auth.Introspector, token strin
 	if token == "" {
 		return nil, auth.ErrInvalidToken
 	}
-	id, err := introspector.Resolve(c.Request.Context(), auth.HashToken(token), "")
+	id, err := introspector.Resolve(c.Request.Context(), auth.HashToken(token))
 	closed := auth.PlaceClosed(err)
 	if closed != nil {
 		// Its holder proves the key like any other before being told.
@@ -158,7 +161,6 @@ func rejectAccount(c *gin.Context, err error) {
 // what kind — no tenant, branch, roles or permissions.
 func injectAccountHeaders(c *gin.Context, id *auth.Identity) {
 	h := c.Request.Header
-	h.Del(HeaderActingUser)
 	h.Set(HeaderUserID, id.AccountID)
 	h.Set(HeaderUserType, UserTypeAccount)
 	h.Set(HeaderAccountID, id.AccountID)

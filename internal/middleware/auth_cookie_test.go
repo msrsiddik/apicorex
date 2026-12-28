@@ -107,26 +107,3 @@ func TestAuth_EmptyBearerFallsBackToCookie(t *testing.T) {
 		t.Errorf("user id = %q, want u_owner", got)
 	}
 }
-
-// The acting-user switch works the same on the cookie path — a shared
-// staff-room browser must be able to hand over the same way a shared device does.
-func TestAuth_CookieWithActingUser(t *testing.T) {
-	srv := newIdentityStub(t)
-	defer srv.Close()
-	r, captured := authTestRig(t, srv.URL)
-
-	w := doAuthCookie(r, "zdt_good", map[string]string{HeaderActingUser: "u_staff"})
-	if w.Code != http.StatusOK {
-		t.Fatalf("status = %d, want 200 (%s)", w.Code, w.Body)
-	}
-	if got := captured.Get(HeaderUserID); got != "u_staff" {
-		t.Errorf("user id = %q, want the acting user", got)
-	}
-	// The acting user's own permissions apply, not the token owner's.
-	if got := captured.Get(HeaderPermissions); got == "*:*" {
-		t.Error("the token owner's permissions leaked past the acting-user switch")
-	}
-	if captured.Get(HeaderActingUser) != "" {
-		t.Error("the acting-user header should be consumed, not forwarded")
-	}
-}

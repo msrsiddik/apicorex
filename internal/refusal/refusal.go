@@ -33,6 +33,10 @@ var (
 	Updating = Reason{title: "সার্ভার আপডেট হচ্ছে", text: "এক মিনিট পরে আবার চেষ্টা করুন।"}
 	// Broken is Down after the request may have gone through.
 	Broken = Reason{title: Down.title, text: Down.text, unsure: true}
+	// TooLarge: what was sent is more than is taken.
+	TooLarge = Reason{title: "ফাইল বা লেখা অনেক বড়", text: "ছোট করে আবার পাঠান।"}
+	// TooSlow: what was sent did not all arrive in time.
+	TooSlow = Reason{title: "পুরোটা এসে পৌঁছায়নি", text: "ইন্টারনেট সংযোগ দেখে আবার পাঠান।"}
 	// Slow: the plugin took the request and did not answer in time.
 	Slow = Reason{title: "সার্ভার সময়মতো উত্তর দেয়নি", text: "একটু পরে আবার চেষ্টা করুন।", unsure: true}
 )

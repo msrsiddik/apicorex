@@ -82,6 +82,7 @@ func main() {
 	}}
 	introspector := auth.NewIntrospector(reg, pluginAPIKey)
 	introspector.SetCallAuth(callAuth)
+	disp.SetForgetUser(introspector.ForgetUser)
 	// Custom-domain routing (a tenant's own domain, no path prefix) shares the
 	// same trust as introspection — see resolveCustomDomain in server/http.go.
 	domainResolver := auth.NewDomainResolver(reg, pluginAPIKey)

@@ -46,11 +46,8 @@ func (s *stubPlatform) BreakGlass(_ context.Context, use bool, ip, ua string) (*
 	return &auth.BreakGlassAnswer{Open: !s.bgClosed, Mode: "auto", Reason: "test", SessionsNotBefore: s.bgNotBefore}, nil
 }
 
-func (s *stubPlatform) Resolve(_ context.Context, hash, acting string) (*auth.Identity, error) {
+func (s *stubPlatform) Resolve(_ context.Context, hash string) (*auth.Identity, error) {
 	s.calls++
-	if acting != "" {
-		return nil, errors.New("a console session never has an acting user")
-	}
 	if s.err != nil {
 		return nil, s.err
 	}

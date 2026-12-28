@@ -46,7 +46,7 @@ var writeReads = map[string]bool{
 // (zpa_, by hash) belongs to, and whether the dashboard key may let anyone in
 // (break-glass). Core's introspector is one; tests use a stub.
 type PlatformAuth interface {
-	Resolve(ctx context.Context, tokenHash, actingUserID string) (*auth.Identity, error)
+	Resolve(ctx context.Context, tokenHash string) (*auth.Identity, error)
 	BreakGlass(ctx context.Context, use bool, ip, userAgent string) (*auth.BreakGlassAnswer, error)
 }
 
@@ -142,7 +142,7 @@ func (h *Handlers) consoleAdmin(c *gin.Context, token string, cookie bool, perm 
 		c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "refused: not a console request"})
 		return nil
 	}
-	id, err := h.platform.Resolve(c.Request.Context(), auth.HashToken(token), "")
+	id, err := h.platform.Resolve(c.Request.Context(), auth.HashToken(token))
 	switch {
 	case errors.Is(err, auth.ErrInvalidToken), errors.Is(err, auth.ErrMembershipRevoked):
 		c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "invalid or expired session"})

@@ -16,11 +16,11 @@ type stubLookup struct{ url string }
 
 func (s stubLookup) GetBaseURL(string) (string, bool) { return s.url, s.url != "" }
 
-// newIdentityStub runs a fake /internal/introspect: token hash of "zdt_good"
-// resolves; acting user "u_staff" gets member perms; acting "u_gone" is revoked.
+// newIdentityStub runs a fake /internal/introspect: "zdt_good" is
+// the owner's token, "zdt_staff" a member's, "zdt_gone" a removed member's. An
+// acting user is answered as Identity once did, so a test sees one get through.
 func newIdentityStub(t *testing.T) *httptest.Server {
 	t.Helper()
-	goodHash := auth.HashToken("zdt_good")
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/internal/introspect" {
 			http.NotFound(w, r)
@@ -36,12 +36,17 @@ func newIdentityStub(t *testing.T) *httptest.Server {
 			ActingUserID string `json:"acting_user_id"`
 		}
 		json.NewDecoder(r.Body).Decode(&in)
-		if in.TokenHash != goodHash {
+		who := map[string]string{auth.HashToken("zdt_good"): "u_owner", auth.HashToken("zdt_staff"): "u_staff",
+			auth.HashToken("zdt_gone"): "u_gone"}[in.TokenHash]
+		if who == "" {
 			w.WriteHeader(http.StatusUnauthorized)
 			json.NewEncoder(w).Encode(map[string]string{"error": "invalid token"})
 			return
 		}
-		switch in.ActingUserID {
+		if in.ActingUserID != "" {
+			who = in.ActingUserID
+		}
+		switch who {
 		case "u_gone":
 			w.WriteHeader(http.StatusUnauthorized)
 			json.NewEncoder(w).Encode(map[string]string{"error": "membership revoked"})
@@ -50,7 +55,7 @@ func newIdentityStub(t *testing.T) *httptest.Server {
 				TenantID: "t_1", TenantSlug: "acme", SchemaName: "tenant_acme",
 				UserID: "u_staff", UserType: "tenant_user",
 				Roles: []string{"member"}, Permissions: []string{"user:read", "branch:read"},
-				// Per tenant, so the acting user does not change them.
+				// Per tenant, so the person does not change them.
 				Features: []string{"schoolyze:attendance", "schoolyze:fees"},
 			})
 		default:
@@ -130,32 +135,26 @@ func TestAuth_OwnerDefault(t *testing.T) {
 	}
 }
 
-// X-Acting-User switches the injected identity to the acting user's fresh
-// role/permissions, and the acting header itself is consumed (not forwarded).
-func TestAuth_ActingUser(t *testing.T) {
+// A session is its owner's: naming somebody else in X-Acting-User changes
+// nothing, by bearer or by cookie, and the header does not reach a plugin.
+func TestAuth_NobodyActsAsAnother(t *testing.T) {
 	srv := newIdentityStub(t)
 	defer srv.Close()
 	r, captured := authTestRig(t, srv.URL)
-
-	w := doAuth(r, map[string]string{
-		"Authorization":  "Bearer zdt_good",
-		HeaderActingUser: "u_staff",
-	})
-	if w.Code != http.StatusOK {
-		t.Fatalf("status = %d, want 200 (%s)", w.Code, w.Body)
-	}
-	if got := captured.Get(HeaderUserID); got != "u_staff" {
-		t.Errorf("user id header = %q, want u_staff", got)
-	}
-	if got := captured.Get(HeaderPermissions); got != "user:read,branch:read" {
-		t.Errorf("permissions header = %q, want member perms", got)
-	}
-	if got := captured.Get(HeaderActingUser); got != "" {
-		t.Errorf("X-Acting-User must be consumed, still present: %q", got)
+	named := map[string]string{HeaderActingUser: "u_owner"}
+	for how, w := range map[string]*httptest.ResponseRecorder{
+		"bearer": doAuth(r, map[string]string{"Authorization": "Bearer zdt_staff", HeaderActingUser: "u_owner"}),
+		"cookie": doAuthCookie(r, "zdt_staff", named),
+	} {
+		if w.Code != http.StatusOK || captured.Get(HeaderUserID) != "u_staff" ||
+			captured.Get(HeaderPermissions) != "user:read,branch:read" || captured.Get(HeaderActingUser) != "" {
+			t.Errorf("%s naming the owner: %d, went on as %q with %q, header %q", how, w.Code,
+				captured.Get(HeaderUserID), captured.Get(HeaderPermissions), captured.Get(HeaderActingUser))
+		}
 	}
 }
 
-// Error mapping: bad/missing bearer → 401 invalid token; removed acting user →
+// Error mapping: bad/missing bearer → 401 invalid token; removed member →
 // 401 membership revoked (verbatim, so the app's revoke detection works);
 // identity unreachable → 503, never a session-wiping 401.
 func TestAuth_ErrorMapping(t *testing.T) {
@@ -173,12 +172,12 @@ func TestAuth_ErrorMapping(t *testing.T) {
 		t.Errorf("unknown token = %d, want 401", w.Code)
 	}
 
-	w := doAuth(r, map[string]string{"Authorization": "Bearer zdt_good", HeaderActingUser: "u_gone"})
+	w := doAuth(r, map[string]string{"Authorization": "Bearer zdt_gone"})
 	if w.Code != http.StatusUnauthorized {
-		t.Errorf("revoked acting = %d, want 401", w.Code)
+		t.Errorf("revoked member = %d, want 401", w.Code)
 	}
 	if body := w.Body.String(); !strings.Contains(body, "membership revoked") {
-		t.Errorf("revoked acting body = %s, want membership revoked", body)
+		t.Errorf("revoked member body = %s, want membership revoked", body)
 	}
 
 	// identity down → 503
@@ -207,7 +206,7 @@ func TestAuth_RefusalCodes(t *testing.T) {
 		"nothing sent":   {nil, `{"code":"not_signed_in","error":"missing authorization header"}`},
 		"a portal token": {map[string]string{"Authorization": "Bearer szp_x"}, `{"code":"unknown_token","error":"invalid token"}`},
 		"revoked token":  {map[string]string{"Authorization": "Bearer zdt_wrong"}, `{"code":"invalid_token","error":"invalid token"}`},
-		"removed member": {map[string]string{"Authorization": "Bearer zdt_good", HeaderActingUser: "u_gone"}, `{"code":"membership_revoked","error":"membership revoked"}`},
+		"removed member": {map[string]string{"Authorization": "Bearer zdt_gone"}, `{"code":"membership_revoked","error":"membership revoked"}`},
 	} {
 		if w := doAuth(r, tc.h); w.Code != http.StatusUnauthorized || strings.TrimSpace(w.Body.String()) != tc.want {
 			t.Errorf("%s: %d %s, want %s", name, w.Code, w.Body, tc.want)
@@ -234,8 +233,8 @@ func TestAuth_IdentityRefusingCoreIsNotASignOut(t *testing.T) {
 	}
 }
 
-// Introspection results are cached: a second resolve for the same (token,
-// acting) pair within the TTL doesn't hit identity again.
+// Introspection results are cached: a second resolve for the same token
+// within the TTL doesn't hit identity again.
 func TestAuth_CachesIntrospection(t *testing.T) {
 	calls := 0
 	goodHash := auth.HashToken("zdt_good")

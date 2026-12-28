@@ -1,7 +1,7 @@
 // Package middleware holds Core's Gin middleware: device-token authentication
 // (via Identity introspection) and tenant-context header handling. Together
 // they ensure every proxied request carries trusted, un-spoofable tenant
-// identity resolved fresh for the ACTING user.
+// identity resolved fresh.
 package middleware
 
 import (
@@ -85,16 +85,15 @@ const signOutEverywhereSuffix = "/auth/logout-all"
 // out the cache.
 const stepUpVerifySuffix = "/step-up/verify"
 
-// HeaderActingUser is CLIENT-supplied input: the PIN-unlocked user the device
-// claims is operating it. It is validated (membership + status) during
-// introspection, then consumed — plugins never see it, only the trusted
-// X-ApiCoreX-User-ID that results.
+// HeaderActingUser once let a client name another member as the one using its
+// session (a till several people unlock with a PIN). Nothing on a server ever
+// checked the PIN, so anybody signed in could be anybody else, the owner
+// included. It is read nowhere now, and taken off so that no plugin starts to.
 const HeaderActingUser = "X-Acting-User"
 
 // Auth returns middleware that requires a valid opaque device token
-// (Bearer zdt_...). The token is hashed and resolved through Identity together
-// with the optional X-Acting-User header; the resulting Identity is stored on
-// the context for IdentityFrom. A nil introspector disables auth (dev only).
+// (Bearer zdt_...). The token is hashed and resolved through Identity; the
+// resulting Identity is stored on the context for IdentityFrom. A nil introspector disables auth (dev only).
 func Auth(introspector *auth.Introspector) gin.HandlerFunc {
 	return AuthWithLogin(introspector, "")
 }
@@ -146,12 +145,11 @@ func AuthWithLogin(introspector *auth.Introspector, loginURL string) gin.Handler
 			// raw, not hashed (see Introspector.ResolvePlatform).
 			id, err = introspector.ResolvePlatform(c.Request.Context(), tokenStr)
 		case strings.HasPrefix(tokenStr, "zdt_"):
-			id, err = introspector.Resolve(c.Request.Context(), auth.HashToken(tokenStr), c.GetHeader(HeaderActingUser))
+			id, err = introspector.Resolve(c.Request.Context(), auth.HashToken(tokenStr))
 		case strings.HasPrefix(tokenStr, "zpa_"):
 			// A personal platform admin's console session: a database row like
-			// a device token, so resolved the same way, by hash. Never with an
-			// acting user — nobody PIN-switches into a console.
-			id, err = introspector.Resolve(c.Request.Context(), auth.HashToken(tokenStr), "")
+			// a device token, so resolved the same way, by hash.
+			id, err = introspector.Resolve(c.Request.Context(), auth.HashToken(tokenStr))
 		default:
 			rejectUnauthenticated(c, loginURL, "invalid token", codeUnknownToken)
 			return
@@ -256,9 +254,9 @@ func OptionalAuth(introspector *auth.Introspector) gin.HandlerFunc {
 		case strings.HasPrefix(tokenStr, "zps_"):
 			id, err = introspector.ResolvePlatform(c.Request.Context(), tokenStr)
 		case strings.HasPrefix(tokenStr, "zdt_"):
-			id, err = introspector.Resolve(c.Request.Context(), auth.HashToken(tokenStr), c.GetHeader(HeaderActingUser))
+			id, err = introspector.Resolve(c.Request.Context(), auth.HashToken(tokenStr))
 		case strings.HasPrefix(tokenStr, "zpa_"):
-			id, err = introspector.Resolve(c.Request.Context(), auth.HashToken(tokenStr), "")
+			id, err = introspector.Resolve(c.Request.Context(), auth.HashToken(tokenStr))
 		default:
 			c.Next()
 			return

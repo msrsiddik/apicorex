@@ -1,7 +1,7 @@
 // Package auth resolves the opaque device tokens issued by the Identity plugin.
 // Core never sees claims — every request's bearer is hashed and introspected
 // against Identity (with a short cache), which returns the tenant scope and the
-// ACTING user's fresh role/permissions. Core only forwards trusted headers; it
+// person's fresh role/permissions. Core only forwards trusted headers; it
 // never issues or parses tokens itself.
 package auth
 
@@ -23,8 +23,8 @@ import (
 // ErrInvalidToken: unknown or revoked device token — the device must log in again.
 var ErrInvalidToken = errors.New("invalid token")
 
-// ErrMembershipRevoked: the token is fine but the acting user (or the token's
-// owner) has been removed/suspended from the tenant.
+// ErrMembershipRevoked: the token is fine but its owner
+// has been removed/suspended from the tenant.
 var ErrMembershipRevoked = errors.New("membership revoked")
 
 // ErrUnavailable: Identity could not be reached — the caller gets a 503, not a
@@ -54,7 +54,7 @@ func ttlFor(id *Identity, err error) time.Duration {
 
 // Identity is the resolved request identity Core injects as X-ApiCoreX-*
 // headers: tenant/branch scope from the device token, user/roles/permissions
-// from the ACTING user (fresh from Identity's DB).
+// from the token's owner (fresh from Identity's DB).
 type Identity struct {
 	TenantID   string `json:"tenant_id"`
 	TenantSlug string `json:"tenant_slug"`
@@ -67,7 +67,7 @@ type Identity struct {
 	BranchSlug string `json:"branch_slug,omitempty"`
 	BranchName string `json:"branch_name,omitempty"`
 	UserID     string `json:"user_id"`
-	// FullName is who the acting user is, for a panel's header. Identity has
+	// FullName is who the person is, for a panel's header. Identity has
 	// always returned it; Core did not carry it, so every panel showed the raw
 	// id — "u_d6372ffa" where a person's name belongs.
 	FullName    string   `json:"full_name,omitempty"`
@@ -127,7 +127,7 @@ type cacheEntry struct {
 
 // Introspector resolves device tokens by calling Identity's plugin-to-plugin
 // /internal/introspect endpoint, with a small in-memory cache keyed by
-// (token hash, acting user).
+// token hash.
 type Introspector struct {
 	reg       baseURLLookup
 	pluginKey string
@@ -137,6 +137,9 @@ type Introspector struct {
 
 	mu    sync.Mutex
 	cache map[string]cacheEntry
+	// forgets counts ForgetUser calls: an answer asked for before one is not
+	// kept after it, since it may be from before the change.
+	forgets uint64
 }
 
 // NewIntrospector builds an Introspector. pluginKey is the shared PLUGIN_API_KEY
@@ -152,24 +155,23 @@ func NewIntrospector(reg baseURLLookup, pluginKey string) *Introspector {
 
 type introspectRequest struct {
 	TokenHash     string `json:"token_hash"`
-	ActingUserID  string `json:"acting_user_id"`
 	PlatformToken string `json:"platform_token,omitempty"`
 }
 
-// Resolve turns a token hash + optional acting user into the request Identity.
+// Resolve turns a token hash into the request Identity: the person the token
+// was issued to, and nobody a client could name instead.
 // Definitive auth answers (valid, invalid, revoked) are cached for cacheTTL;
 // transport failures are never cached.
-func (i *Introspector) Resolve(ctx context.Context, tokenHash, actingUserID string) (*Identity, error) {
-	key := tokenHash + "|" + actingUserID
-
+func (i *Introspector) Resolve(ctx context.Context, tokenHash string) (*Identity, error) {
 	i.mu.Lock()
-	if e, ok := i.cache[key]; ok && time.Now().Before(e.exp) {
+	if e, ok := i.cache[tokenHash]; ok && time.Now().Before(e.exp) {
 		i.mu.Unlock()
 		return e.id, e.err
 	}
+	asked := i.forgets
 	i.mu.Unlock()
 
-	id, err := i.fetch(ctx, tokenHash, actingUserID)
+	id, err := i.fetch(ctx, tokenHash)
 	if !errors.Is(err, ErrUnavailable) {
 		i.mu.Lock()
 		// opportunistic sweep so dead entries don't accumulate forever
@@ -179,13 +181,32 @@ func (i *Introspector) Resolve(ctx context.Context, tokenHash, actingUserID stri
 				delete(i.cache, k)
 			}
 		}
-		i.cache[key] = cacheEntry{id: id, err: err, exp: now.Add(ttlFor(id, err))}
+		if asked == i.forgets {
+			i.cache[tokenHash] = cacheEntry{id: id, err: err, exp: now.Add(ttlFor(id, err))}
+		}
 		i.mu.Unlock()
 	}
 	return id, err
 }
 
-// Forget drops every cached answer for a token. It exists for sign-out: Identity
+// ForgetUser drops every cached answer that is userID, whatever the session
+// or institution, so that the next request asks Identity again. It is for a
+// login closed by somebody else: Core never saw that session's token.
+func (i *Introspector) ForgetUser(userID string) {
+	if userID == "" {
+		return
+	}
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	i.forgets++
+	for k, e := range i.cache {
+		if e.id != nil && e.id.UserID == userID {
+			delete(i.cache, k)
+		}
+	}
+}
+
+// Forget drops the cached answer for a token. It exists for sign-out: Identity
 // revokes the token in its database at once, but Core keeps answering "valid"
 // from this cache for up to cacheTTL, so without it a copy of the token
 // outlives the click on "Sign out" by that long.
@@ -193,14 +214,9 @@ func (i *Introspector) Forget(tokenHash string) {
 	if tokenHash == "" {
 		return
 	}
-	prefix := tokenHash + "|"
 	i.mu.Lock()
 	defer i.mu.Unlock()
-	for k := range i.cache {
-		if strings.HasPrefix(k, prefix) {
-			delete(i.cache, k)
-		}
-	}
+	delete(i.cache, tokenHash)
 }
 
 // ResolvePlatform resolves a self-contained PLATFORM_SECRET session token
@@ -296,12 +312,12 @@ func (i *Introspector) fetchPlatform(ctx context.Context, rawToken string) (*Ide
 	}
 }
 
-func (i *Introspector) fetch(ctx context.Context, tokenHash, actingUserID string) (*Identity, error) {
+func (i *Introspector) fetch(ctx context.Context, tokenHash string) (*Identity, error) {
 	baseURL, ok := i.reg.GetBaseURL("identity")
 	if !ok {
 		return nil, ErrUnavailable
 	}
-	body, _ := json.Marshal(introspectRequest{TokenHash: tokenHash, ActingUserID: actingUserID})
+	body, _ := json.Marshal(introspectRequest{TokenHash: tokenHash})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
 		strings.TrimRight(baseURL, "/")+"/internal/introspect", bytes.NewReader(body))
 	if err != nil {

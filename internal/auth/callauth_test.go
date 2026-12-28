@@ -53,7 +53,7 @@ func TestIntrospectionIsSignedAndSharedKeyFollowsTheSwitch(t *testing.T) {
 	in := NewIntrospector(fakeRegistry{baseURL: srv.URL}, "shared-secret")
 	in.SetCallAuth(ca)
 
-	if _, err := in.Resolve(context.Background(), "hash-1", ""); err != nil {
+	if _, err := in.Resolve(context.Background(), "hash-1"); err != nil {
 		t.Fatal(err)
 	}
 	s := <-seen
@@ -62,7 +62,7 @@ func TestIntrospectionIsSignedAndSharedKeyFollowsTheSwitch(t *testing.T) {
 	}
 
 	shared = false
-	if _, err := in.Resolve(context.Background(), "hash-2", ""); err != nil {
+	if _, err := in.Resolve(context.Background(), "hash-2"); err != nil {
 		t.Fatal(err)
 	}
 	s = <-seen

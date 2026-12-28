@@ -31,7 +31,7 @@ func TestMaxStudents_FromIdentityOnly(t *testing.T) {
 	if w.Code != http.StatusOK || captured.Get(HeaderMaxStudents) != "30" {
 		t.Fatalf("cap = %q (%d), want Identity's 30", captured.Get(HeaderMaxStudents), w.Code)
 	}
-	w = doAuth(r, map[string]string{"Authorization": "Bearer zdt_good", "X-Acting-User": "u_staff", HeaderMaxStudents: "100000"})
+	w = doAuth(r, map[string]string{"Authorization": "Bearer zdt_staff", HeaderMaxStudents: "100000"})
 	if w.Code != http.StatusOK || len(captured.Values(HeaderMaxStudents)) != 0 {
 		t.Fatalf("cap without a plan = %q, want none", captured.Values(HeaderMaxStudents))
 	}
@@ -45,8 +45,7 @@ func TestEdition_AbsentWhenIdentitySaysNothing(t *testing.T) {
 	r, captured := authTestRig(t, srv.URL)
 
 	w := doAuth(r, map[string]string{
-		"Authorization": "Bearer zdt_good",
-		"X-Acting-User": "u_staff",
+		"Authorization": "Bearer zdt_staff",
 		HeaderEdition:   "tutor",
 	})
 	if w.Code != http.StatusOK {

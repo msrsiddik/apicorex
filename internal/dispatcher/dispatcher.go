@@ -21,6 +21,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/msrsiddik/apicorex/internal/auth"
+	"github.com/msrsiddik/apicorex/internal/bodylimit"
 	"github.com/msrsiddik/apicorex/internal/config"
 	"github.com/msrsiddik/apicorex/internal/headersig"
 	"github.com/msrsiddik/apicorex/internal/manifest"
@@ -82,7 +83,19 @@ type Dispatcher struct {
 	// signer signs the injected headers of every proxied request; nil
 	// signs nothing (see SetHeaderSigner).
 	signer *headersig.Holder
+
+	// forgetUser is what HeaderForgetUser asks for; nil does nothing.
+	forgetUser func(userID string)
 }
+
+// HeaderForgetUser on a plugin's answer names a person whose login just
+// changed (closed, or a role taken away): Core drops what it remembers of
+// their sessions before the answer goes out. It is not passed on. All a
+// plugin can do with it is make Core ask Identity again.
+const HeaderForgetUser = "X-ApiCoreX-Forget-User"
+
+// SetForgetUser sets what HeaderForgetUser does.
+func (d *Dispatcher) SetForgetUser(f func(userID string)) { d.forgetUser = f }
 
 // SetHeaderSigner makes every proxied request carry Core's signature over
 // its X-ApiCoreX-* headers, from whatever signer h holds at the time.
@@ -154,11 +167,24 @@ func (d *Dispatcher) ProxyFor(target *url.URL) *httputil.ReverseProxy {
 		ModifyResponse: func(resp *http.Response) error {
 			stripCORSHeaders(resp.Header)
 			secheaders.StripPluginHeaders(resp.Header)
+			if id := resp.Header.Get(HeaderForgetUser); id != "" && d.forgetUser != nil {
+				d.forgetUser(id)
+			}
+			resp.Header.Del(HeaderForgetUser)
 			return nil
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			if rec, ok := w.(*statusRecorder); ok {
 				rec.noAnswer = err
+			}
+			// The caller's body was cut off (see bodylimit): nothing the plugin
+			// did, so nothing the breaker should count.
+			if cut := bodylimit.CutOff(r.Context()); cut != nil {
+				if rec, ok := w.(*statusRecorder); ok {
+					rec.noAnswer, rec.callerCut = nil, true
+				}
+				bodylimit.Refuse(w, r, nonceOf(w), cut.Status)
+				return
 			}
 			if errors.Is(context.Cause(r.Context()), errUpstreamTimeout) {
 				log.Printf("[proxy] %s %s: %v", r.Method, r.URL.Path, errUpstreamTimeout)
@@ -502,7 +528,7 @@ func (d *Dispatcher) FindDomainSurface(surface string) (manifest.DomainSurface, 
 	return manifest.DomainSurface{}, false
 }
 
-// authorized reports whether the resolved identity (the ACTING user, fresh
+// authorized reports whether the resolved identity (fresh
 // from introspection) satisfies entry's declared permission: either the
 // permission itself (wildcards honored) or platform_admin, since platform
 // admins act across tenants by design and may hold no tenant role — and thus no
@@ -726,6 +752,7 @@ func (d *Dispatcher) Dispatch(c *gin.Context) {
 	// them would shut the whole plugin for everyone. A caller who hung up says
 	// nothing about the plugin either way.
 	switch {
+	case rec.callerCut:
 	case rec.noAnswer == nil:
 		d.cb.RecordSuccess(entry.pluginID)
 	case c.Request.Context().Err() == nil:
@@ -757,6 +784,9 @@ type statusRecorder struct {
 	// up, or ran past its request timeout. Nil when it answered, whatever the
 	// status.
 	noAnswer error
+	// callerCut is set when the request stopped short on the caller's side,
+	// which says nothing about the plugin.
+	callerCut bool
 }
 
 func (r *statusRecorder) WriteHeader(code int) {

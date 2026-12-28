@@ -475,8 +475,7 @@ state, `POST …/challenge` and `POST …/verify` with the key's signature, or
 `POST …/code` then `…/verify` with the code). `RequireStepUp` points an account
 there (`"step_up": "/accounts/step-up"`).
 
-It is absent when someone other than the session's owner is using the device
-(a PIN switch): the owner's proof is not theirs. Trust it only with header
+Trust it only with header
 signatures verified (below) — reached directly, a caller could claim any time.
 
 ### `X-ApiCoreX-Schema` is yours alone
@@ -555,6 +554,12 @@ Core itself limits **anonymous** requests per address (a flood guard,
 generous, since an address is often a whole office or a carrier's NAT) and
 wrong dashboard keys per address; signed-in traffic counts against plugin and
 tenant limits. The numbers are on the dashboard (API keys → Address limits).
+
+### Closing somebody's login — `X-ApiCoreX-Forget-User`
+
+Core remembers for up to 30 seconds who a session belongs to. A plugin that has just had a person's login closed,
+or a role taken away, puts their user ID in this header on its answer; Core drops what it remembers of them, so their
+next request asks Identity again. The header is not passed on to the browser.
 
 ### Signed headers — `X-ApiCoreX-Signature`
 

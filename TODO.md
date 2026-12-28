@@ -90,7 +90,7 @@
 
 - [x] ~~"Per-request introspection risks coupling Core's uptime to Identity's"~~
       — already answered: `internal/auth/introspect.go` in Core caches results
-      for 30s (in-memory, keyed by token hash + acting user), so it's not a
+      for 30s (in-memory, keyed by token hash), so it's not a
       raw per-request network hop.
 - [x] ~~"Duplicate commit in Identity history"~~ — checked `252f1d5` vs
       `a1a89bb`: same commit *message*, entirely different diffs (the second is

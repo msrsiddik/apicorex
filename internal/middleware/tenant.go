@@ -8,7 +8,7 @@ import (
 )
 
 // Tenant context headers Core injects into proxied requests after resolving the
-// device token + acting user through Identity.
+// device token through Identity.
 const (
 	HeaderTenantID   = "X-ApiCoreX-Tenant-ID"
 	HeaderTenantSlug = "X-ApiCoreX-Tenant-Slug"
@@ -22,7 +22,7 @@ const (
 	// HeaderMaxStudents is the tenant's plan's cap on active students (a
 	// Lite tutor's plan). Absent when there is none.
 	HeaderMaxStudents = "X-ApiCoreX-Max-Students"
-	HeaderSchema     = "X-ApiCoreX-Schema"
+	HeaderSchema      = "X-ApiCoreX-Schema"
 	// HeaderTenantSchema carries the tenant's BASE schema (tenant_<slug>),
 	// alongside HeaderSchema's per-plugin one.
 	//
@@ -44,7 +44,7 @@ const (
 	HeaderBranchSlug = "X-ApiCoreX-Branch-Slug"
 	HeaderBranchName = "X-ApiCoreX-Branch-Name"
 	HeaderUserID     = "X-ApiCoreX-User-ID"
-	// HeaderUserName is the acting user's name, for a panel's header. Without
+	// HeaderUserName is the person's name, for a panel's header. Without
 	// it a panel can only show the id, which is what every panel did.
 	HeaderUserName    = "X-ApiCoreX-User-Name"
 	HeaderUserType    = "X-ApiCoreX-User-Type"
@@ -103,9 +103,8 @@ const (
 )
 
 // StripSpoofedHeaders removes any client-supplied X-ApiCoreX-* headers so clients
-// cannot impersonate a tenant/user. Runs before auth, on every request. Note:
-// X-Acting-User is NOT stripped — it is legitimate client input, validated and
-// consumed during auth.
+// cannot impersonate a tenant/user, and the retired X-Acting-User. Runs before
+// auth, on every request.
 //
 // Every header with the prefix, not a list of known ones (as it was): Core
 // signs every X-ApiCoreX-* header a request carries (headersig), so one a
@@ -119,6 +118,7 @@ func StripSpoofedHeaders() gin.HandlerFunc {
 				c.Request.Header.Del(name)
 			}
 		}
+		c.Request.Header.Del(HeaderActingUser)
 		c.Next()
 	}
 }
@@ -139,9 +139,7 @@ func InjectForwardedHost(c *gin.Context) {
 
 // InjectTenantHeaders sets trusted X-ApiCoreX-* headers from the resolved
 // identity onto the request, so the proxied plugin receives tenant context.
-// User-ID is the ACTING user. The client's X-Acting-User header is deleted
-// after consumption — plugins only ever see the trusted headers. No-op when
-// the request is unauthenticated (public routes).
+// No-op when the request is unauthenticated (public routes).
 //
 // schema is the schema this particular plugin owns, which the caller derives
 // from the plugin's manifest — see dispatcher.Dispatch. It is passed in rather
@@ -158,7 +156,6 @@ func InjectTenantHeaders(c *gin.Context, schema, nav string) {
 		return
 	}
 	h := c.Request.Header
-	h.Del(HeaderActingUser)
 	h.Set(HeaderTenantID, id.TenantID)
 	h.Set(HeaderTenantSlug, id.TenantSlug)
 	h.Set(HeaderSchema, schema)

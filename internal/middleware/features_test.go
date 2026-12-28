@@ -65,7 +65,7 @@ func TestFeatures_AbsentWhenUnauthenticated(t *testing.T) {
 	}
 }
 
-// Switching the acting user must not change the features: they belong to the
+// Another member of the same tenant sees the same features: they belong to the
 // institution, not the person. A member and an owner of the same tenant see the
 // same modules and differ only in what they may do inside them.
 func TestFeatures_SameForEveryUserOfATenant(t *testing.T) {
@@ -77,8 +77,7 @@ func TestFeatures_SameForEveryUserOfATenant(t *testing.T) {
 	asOwner := captured.Get(HeaderFeatures)
 
 	doAuth(r, map[string]string{
-		"Authorization":  "Bearer zdt_good",
-		HeaderActingUser: "u_staff",
+		"Authorization": "Bearer zdt_staff",
 	})
 	asStaff := captured.Get(HeaderFeatures)
 
@@ -86,7 +85,7 @@ func TestFeatures_SameForEveryUserOfATenant(t *testing.T) {
 		t.Errorf("features differ by user: owner %q, staff %q", asOwner, asStaff)
 	}
 	if captured.Get(HeaderPermissions) == "*:*" {
-		t.Error("acting user's permissions did not narrow; the rig is not exercising the switch")
+		t.Error("the member has the owner's permissions; the rig is not exercising two people")
 	}
 }
 
