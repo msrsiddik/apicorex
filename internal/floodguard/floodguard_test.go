@@ -268,3 +268,30 @@ func TestPluginSessionsAreNotCharged(t *testing.T) {
 		}
 	}
 }
+
+// One IPv6 connection has a whole /64 to call from: changing the address
+// within it starts neither a new bucket nor new tries at the dashboard.
+func TestOneIPv6ConnectionIsOneCaller(t *testing.T) {
+	g, _ := guard(Settings{Enabled: true, Rate: 1, Burst: 2, LoginFailures: 2, LoginWindow: time.Minute})
+	e := engine(g)
+	same := []string{"2001:db8:1:2::1", "2001:db8:1:2::2", "2001:db8:1:2:ffff::3"}
+	for i, ip := range same {
+		want := http.StatusOK
+		if i == 2 {
+			want = http.StatusTooManyRequests
+		}
+		if w := hit(e, "["+ip+"]", "/school/", ""); w.Code != want {
+			t.Errorf("request %d: %d, want %d", i+1, w.Code, want)
+		}
+		if refused := g.LoginWait(clientaddr.Addr{IP: ip}) > 0; refused != (i == 2) {
+			t.Errorf("dashboard try %d: refused %v", i+1, refused)
+		}
+		g.LoginFailed(clientaddr.Addr{IP: ip})
+	}
+	if w := hit(e, "[2001:db8:1:3::1]", "/school/", ""); w.Code != http.StatusOK {
+		t.Errorf("another connection: %d", w.Code)
+	}
+	if g.LoginWait(clientaddr.Addr{IP: "2001:db8:1:3::1"}) != 0 {
+		t.Error("another connection may not try the dashboard")
+	}
+}

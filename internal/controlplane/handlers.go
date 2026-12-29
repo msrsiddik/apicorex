@@ -19,6 +19,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	"github.com/msrsiddik/apicorex/internal/bodylimit"
 	"github.com/msrsiddik/apicorex/internal/clientaddr"
 	"github.com/msrsiddik/apicorex/internal/dispatcher"
 	"github.com/msrsiddik/apicorex/internal/floodguard"
@@ -149,6 +150,16 @@ func New(reg *registry.Registry, disp *dispatcher.Dispatcher, injector *openapi.
 	}
 }
 
+// SessionFirst reports a path behind requireSession: its body is read, and
+// limited, only once the session is known to be good (see Mount).
+func SessionFirst(path string) bool {
+	switch path {
+	case "/_core/admin/login", "/_core/admin/logout", "/_core/admin/login-required":
+		return false
+	}
+	return strings.HasPrefix(path, "/_core/admin/")
+}
+
 // Mount registers the /_core/* routes on the engine.
 func (h *Handlers) Mount(engine *gin.Engine) {
 	g := engine.Group("/_core")
@@ -177,7 +188,7 @@ func (h *Handlers) Mount(engine *gin.Engine) {
 	// operator actions from the gateway dashboard — gated by a session token
 	// from /admin/login. Login disabled (apicorexSecret == "") means these are
 	// open, matching the rest of Core's dev-mode posture.
-	admin := g.Group("/admin", h.requireSession)
+	admin := g.Group("/admin", h.requireSession, bodylimit.Middleware(func(*gin.Context) bodylimit.Limit { return bodylimit.SignedIn }))
 	admin.GET("/session", h.sessionInfo)
 	admin.POST("/plugins/:id/reset-breaker", h.resetBreaker)
 	admin.POST("/plugins/:id/deregister", h.adminDeregister)

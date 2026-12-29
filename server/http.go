@@ -58,7 +58,7 @@ func NewHTTP(
 ) *HTTPServer {
 	gin.SetMode(gin.ReleaseMode)
 	engine := gin.New()
-	engine.Use(gin.Recovery())
+	engine.Use(gin.Recovery(), bodylimit.Leftover)
 
 	// Who is calling, read once from what Core's own proxies wrote (see
 	// internal/clientaddr) — first, so the dashboard login's limit and every
@@ -71,21 +71,17 @@ func NewHTTP(
 	// Core's own endpoints, before any of them is mounted; what is proxied has
 	// its limit further down, once the caller is known.
 	//
-	// The body is buffered, not streamed (it is not a file upload), so the
-	// limit is also how much memory one unauthenticated connection can hold
-	// here until the read deadline. Every own request is small JSON or none —
-	// registration sends only {base_url, api_key} and Core then pulls the
-	// manifest from the plugin itself, the CSP report self-limits to 16 KB,
-	// the admin and config writes are a handful of fields. So the limit is
-	// the small Anonymous one (256 KB). It used to be bodylimit.Own (8 MB) on
-	// the mistaken belief that registration carried the OpenAPI document;
-	// that let 40 connections to /health or /_core/csp-report hold ~320 MB of
-	// a 512 MB container (reviewer's TestZZOwnBody), reachable without signing
-	// in and before the flood guard.
-	ownBody := bodylimit.Middleware(func(*gin.Context) bodylimit.Limit { return bodylimit.Anonymous })
+	// Pages and lists leave a body unread. The dashboard's admin routes ask for a
+	// session before they read one, and have their limit there
+	// (controlplane.Mount). The rest is small JSON from somebody not signed in.
+	small := bodylimit.Middleware(func(*gin.Context) bodylimit.Limit { return bodylimit.Small })
 	engine.Use(func(c *gin.Context) {
-		if coreOwnPath(c.Request.URL.Path) {
-			ownBody(c)
+		switch p := c.Request.URL.Path; {
+		case !coreOwnPath(p), controlplane.SessionFirst(p):
+		case strings.HasPrefix(p, "/_core/"):
+			small(c)
+		default:
+			bodylimit.Unread(c)
 		}
 	})
 	if flood == nil {

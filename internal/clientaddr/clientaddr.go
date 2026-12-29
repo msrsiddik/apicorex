@@ -39,6 +39,7 @@ package clientaddr
 import (
 	"net"
 	"net/http"
+	"net/netip"
 	"strconv"
 	"strings"
 
@@ -67,6 +68,24 @@ type Addr struct {
 	// outside TRUSTED_PROXIES). IP is then the proxy's, shared by everyone
 	// behind it, so nothing should count against it as if it were one caller.
 	Unattributed bool
+}
+
+// Counted is the address a limit should count under: the IP, or for IPv6 its
+// /64. That is what one connection is given, so whoever has it can call from
+// any of its addresses. "" for a caller nothing can be counted against.
+func (a Addr) Counted() string {
+	if a.Unattributed {
+		return ""
+	}
+	ip, err := netip.ParseAddr(a.IP)
+	if err != nil || ip.Unmap().Is4() {
+		return a.IP
+	}
+	net64, err := ip.WithZone("").Prefix(64)
+	if err != nil {
+		return a.IP
+	}
+	return net64.String()
 }
 
 // Resolver reads callers. Hops is the number of proxies in front of Core;

@@ -10,6 +10,8 @@ import (
 	"net/http/httptest"
 	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -47,7 +49,7 @@ func bodyRig(t *testing.T) (addr string) {
 	disp := dispatcher.New(reg, protection.NewCircuitBreaker(1, time.Minute), protection.NewBulkhead(1), config.Defaults())
 	injector := openapi.NewInjector()
 	s := NewHTTP(reg, disp, injector, auth.NewIntrospector(reg, "k"), auth.NewDomainResolver(reg, "k"),
-		controlplane.New(reg, disp, injector, "k", nil, "k", ""), nil, ":0", nil, nil, nil, nil, nil, appversion.New())
+		controlplane.New(reg, disp, injector, "k", nil, "k", "dashboard-key"), nil, ":0", nil, nil, nil, nil, nil, appversion.New())
 
 	plugin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, q *http.Request) {
 		switch q.URL.Path {
@@ -122,7 +124,7 @@ func TestBodyLimits(t *testing.T) {
 		b, _ := io.ReadAll(res.Body)
 		return res.StatusCode, string(b)
 	}
-	anon, staff, upload := bodylimit.Anonymous.Bytes, bodylimit.SignedIn.Bytes, bodylimit.Upload.Bytes
+	anon, small, staff, upload := bodylimit.Anonymous.Bytes, bodylimit.Small.Bytes, bodylimit.SignedIn.Bytes, bodylimit.Upload.Bytes
 	for _, c := range []struct {
 		name, path, token, ctype string
 		size                     int64
@@ -140,10 +142,30 @@ func TestBodyLimits(t *testing.T) {
 		{"operator's file", "/in", "zdt_admin", form, 3 * upload, 200},
 		{"operator's json", "/in", "zdt_admin", "application/json", staff + 1, 413},
 		{"nobody, on a closed route", "/in", "", "application/json", anon + 1, 401},
-		{"Core's own", "/_core/register", "", "application/json", bodylimit.Own.Bytes + 1, 413},
+		// Core's own: small where anybody may send one, left unread where
+		// there is nothing to send. (An answer of 401 or 404 took the body.)
+		{"a plugin's registration, at the limit", "/_core/register", "", "application/json", small, 400},
+		{"a plugin's registration, one over", "/_core/register", "", "application/json", small + 1, 413},
+		{"a browser's report", "/_core/csp-report", "", "application/json", small, 204},
+		{"a browser's report, one over", "/_core/csp-report", "", "application/json", small + 1, 413},
+		{"a token is no help there", "/_core/heartbeat", "zdt_staff", "application/json", small + 1, 413},
+		{"the dashboard's sign-in", "/_core/admin/login", "", "application/json", small + 1, 413},
+		{"health", "/health", "", "application/json", 1, 0},
+		{"health, with a token", "/health", "zdt_admin", form, 1, 0},
+		{"the plugin list", "/plugins", "", "application/json", 1, 0},
+		{"metrics", "/metrics", "", "application/json", 1, 0},
+		{"the dashboard", "/dashboard/", "", "application/json", 1, 0},
+		// The session first, then the body: refused without reading it.
+		{"an admin route, nobody", "/_core/admin/plugins/x/reset-breaker", "", "application/json", staff + 1, 401},
 	} {
 		for _, chunked := range []bool{false, true} {
 			got, body := send(c.path, c.token, c.ctype, c.size, chunked)
+			if c.status == 0 { // answered, or no such POST; the body is nobody's business
+				if got == 0 || got == 413 || got >= 500 {
+					t.Errorf("%s, chunked %v: %d %s", c.name, chunked, got, body)
+				}
+				continue
+			}
 			if got == 0 && c.status == 413 && chunked {
 				t.Logf("%s, chunked: hung up on (%s)", c.name, body)
 				continue
@@ -191,6 +213,163 @@ func TestBodyLimits_AFloodOfLargeBodiesCostsLittle(t *testing.T) {
 		t.Errorf("20 bodies of 100 MB allocated %d MB", mb)
 	} else {
 		t.Logf("20 bodies of 100 MB allocated %d MB", mb)
+	}
+}
+
+// Senders who stop one byte short hold what they sent until their time runs
+// out, and the flood guard, which counts a request when it ends, sees none of
+// them. What one address holds has a limit of its own, on every path; the
+// others there are refused, and once they let go it is as before.
+func TestBodyLimits_BodiesHeldAtOnce(t *testing.T) {
+	addr := bodyRig(t)
+	const n = 400
+	for _, path := range []string{"/open", "/health", "/_core/csp-report", "/_core/register"} {
+		runtime.GC()
+		var a, z runtime.MemStats
+		runtime.ReadMemStats(&a)
+		size := int(bodylimit.Anonymous.Bytes)
+		conns := make([]net.Conn, n)
+		var sent sync.WaitGroup
+		for i := range conns {
+			conn, err := net.Dial("tcp", addr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			conns[i] = conn
+			sent.Go(func() {
+				fmt.Fprintf(conn, "POST %s HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n%x\r\n", path, size)
+				_, _ = io.Copy(conn, endless(int64(size-1)))
+			})
+		}
+		sent.Wait()
+		time.Sleep(300 * time.Millisecond)
+		runtime.GC()
+		runtime.ReadMemStats(&z)
+		// Unlimited it is 100 MB of bodies for these 400.
+		if mb := (int64(z.HeapAlloc) - int64(a.HeapAlloc)) >> 20; mb > 25 {
+			t.Errorf("%s: %d senders who never finish hold %d MB", path, n, mb)
+		} else {
+			t.Logf("%s: %d senders who never finish hold %d MB", path, n, mb)
+		}
+		if path == "/open" {
+			// The plugin's one place is free: nobody reached it. A stranger
+			// there is told to wait, and somebody signed in is not.
+			res, err := http.Post("http://"+addr+path, "application/json", strings.NewReader(strings.Repeat("x", size)))
+			if err != nil || res.StatusCode != http.StatusTooManyRequests || res.Header.Get("Retry-After") == "" {
+				t.Errorf("one more from that address: %v %v", res, err)
+			}
+			req, _ := http.NewRequest("POST", "http://"+addr+"/in", strings.NewReader(strings.Repeat("x", size)))
+			req.Header.Set("Authorization", "Bearer zdt_staff")
+			if res, err := http.DefaultClient.Do(req); err != nil || res.StatusCode != http.StatusOK {
+				t.Errorf("somebody signed in, meanwhile: %v %v", res, err)
+			}
+		}
+		for _, conn := range conns {
+			conn.Close()
+		}
+		time.Sleep(300 * time.Millisecond)
+		// The flood guard has counted them now, so it may say wait first.
+		for try := 0; path == "/open"; try++ {
+			res, err := http.Post("http://"+addr+path, "application/json", strings.NewReader(strings.Repeat("x", size)))
+			if err == nil && res.StatusCode == http.StatusOK {
+				break
+			}
+			if try == 20 {
+				t.Fatalf("after they let go: %v %v", res, err)
+			}
+			time.Sleep(500 * time.Millisecond)
+		}
+	}
+}
+
+// An answer that did not read the body does not wait for the rest of it: not
+// before it is given, and not after, when net/http would read on to use the
+// connection again.
+func TestBodyLimits_NobodyWaitsForABodyNotRead(t *testing.T) {
+	addr := bodyRig(t)
+	for _, head := range []string{
+		"GET /health HTTP/1.1\r\nContent-Length: 1000",
+		"GET /health HTTP/1.1\r\nTransfer-Encoding: chunked",
+		"GET /docs HTTP/1.1\r\nContent-Length: 1000",
+		"POST /_core/register HTTP/1.1\r\nContent-Length: 100000",
+		"POST /_core/admin/plugins/x/reset-breaker HTTP/1.1\r\nContent-Length: 1000",
+		"POST /in HTTP/1.1\r\nContent-Length: 1000",
+	} {
+		t.Run(strings.ReplaceAll(head, "\r\n", " "), func(t *testing.T) {
+			t.Parallel()
+			conn, err := net.Dial("tcp", addr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			_ = conn.SetDeadline(time.Now().Add(6 * time.Second))
+			fmt.Fprintf(conn, "%s\r\nHost: x\r\nContent-Type: application/json\r\n\r\n", head)
+			res, err := http.ReadResponse(bufio.NewReader(conn), nil)
+			if err != nil {
+				t.Fatalf("no answer: %v", err)
+			}
+			if strings.HasPrefix(head, "GET /health") && res.StatusCode != http.StatusOK {
+				t.Errorf("answer %d", res.StatusCode)
+			}
+			if _, err := io.Copy(io.Discard, res.Body); err != nil {
+				t.Fatalf("the answer's end: %v", err)
+			}
+			if _, err := conn.Read(make([]byte, 1)); err != io.EOF {
+				t.Errorf("the connection is still held: %v", err)
+			}
+		})
+	}
+}
+
+// A school's morning: three hundred phones behind one address, all in the
+// middle of sending at the same moment, each a big class's register. Nobody
+// is refused; the limit is on what is held, not on how many ask. The same for
+// three hundred sign-in forms.
+func TestBodyLimits_ASchoolBehindOneAddress(t *testing.T) {
+	addr := bodyRig(t)
+	const n = 300
+	for _, c := range []struct {
+		name, path, auth string
+		size             int
+	}{
+		{"registers", "/in", "Authorization: Bearer zdt_staff\r\n", 20 << 10}, // about 120 students
+		{"sign-ins", "/open", "", 2 << 10},
+	} {
+		conns := make([]net.Conn, n)
+		var sent sync.WaitGroup
+		for i := range conns {
+			conn, err := net.Dial("tcp", addr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			_ = conn.SetDeadline(time.Now().Add(30 * time.Second))
+			conns[i] = conn
+			sent.Go(func() {
+				fmt.Fprintf(conn, "POST %s HTTP/1.1\r\nHost: x\r\n%sContent-Type: application/json\r\nContent-Length: %d\r\n\r\n", c.path, c.auth, c.size)
+				_, _ = io.Copy(conn, endless(int64(c.size-1)))
+			})
+		}
+		sent.Wait()
+		time.Sleep(200 * time.Millisecond) // every one is held, a byte short
+		var refused atomic.Int64
+		for _, conn := range conns {
+			// Not in the same instant: how many a plugin is asked at once is
+			// the bulkhead's business (100, and 100 in line), whoever asks.
+			time.Sleep(time.Millisecond)
+			sent.Go(func() {
+				_, _ = conn.Write([]byte("x"))
+				res, err := http.ReadResponse(bufio.NewReader(conn), nil)
+				if err != nil || res.StatusCode != http.StatusOK {
+					refused.Add(1)
+					t.Logf("%s: %v %v", c.name, res, err)
+				}
+			})
+		}
+		sent.Wait()
+		if k := refused.Load(); k != 0 {
+			t.Errorf("%s: %d of %d honest senders at one address refused", c.name, k, n)
+		}
 	}
 }
 

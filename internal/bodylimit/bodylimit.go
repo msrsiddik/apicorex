@@ -14,6 +14,12 @@
 // A file upload is the exception: multipart, from a signed-in caller. It is
 // streamed, counted on its way through. The plugin has its own, smaller limit
 // for each kind of file.
+//
+// What is read here is held in memory until the request is over, and a limit
+// on each body is none on how many are held at once: a sender who stops one
+// byte short holds theirs until its time runs out. The flood guard does not
+// see those either, since it counts a request when it ends. So what is held
+// has its own limit, for each address and altogether (room).
 package bodylimit
 
 import (
@@ -29,6 +35,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 
+	"github.com/msrsiddik/apicorex/internal/clientaddr"
 	"github.com/msrsiddik/apicorex/internal/refusal"
 	"github.com/msrsiddik/apicorex/internal/secheaders"
 )
@@ -52,10 +59,107 @@ var (
 	// Operator is for a platform administrator's files: a database to restore
 	// is as large as it is.
 	Operator = Limit{}
-	// Own is for Core's own endpoints. A plugin's registration carries its
-	// OpenAPI document.
-	Own = Limit{8 << 20, time.Minute}
+	// Small is for Core's own endpoints that take a body from somebody not yet
+	// signed in: a plugin's registration ({base_url, api_key}; Core fetches the
+	// manifest itself) and heartbeat, the dashboard's sign-in, a browser's CSP
+	// report, which its handler cuts at the same 16 KB.
+	Small = Limit{16 << 10, 10 * time.Second}
 )
+
+// How much may be held at once of bodies still arriving or being answered.
+// Strangers have a room of their own, so that filling it does not stop
+// anybody signed in from saving. One address may be a whole school: thousands
+// of ordinary requests fit in its share.
+//
+// brief is a room apart for strangers' bodies that say they are small, a
+// sign-in form among them: somebody filling the strangers' room with large
+// ones, from the same school's address even, leaves it alone. When it is full
+// itself they go to the strangers' room, and are refused when that is full too.
+var (
+	strangers = &room{each: 4 << 20, all: 64 << 20}
+	brief     = &room{each: 2 << 20, all: 16 << 20}
+	members   = &room{each: 16 << 20, all: 96 << 20}
+)
+
+// briefBytes is the most a body may say it has and still be brief.
+const briefBytes = 4 << 10
+
+// room counts bytes held, by address and altogether.
+type room struct {
+	each, all int64
+
+	mu     sync.Mutex
+	total  int64
+	byAddr map[string]int64
+}
+
+// take makes room for n more bytes from addr, or says with which status they
+// are refused. "" is an address that is nobody's in particular (a proxy Core
+// does not read): only the total holds it.
+func (r *room) take(addr string, n int64) (status int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if addr != "" && r.byAddr[addr]+n > r.each {
+		return http.StatusTooManyRequests
+	}
+	if r.total+n > r.all {
+		return http.StatusServiceUnavailable
+	}
+	if r.byAddr == nil {
+		r.byAddr = map[string]int64{}
+	}
+	r.total += n
+	if addr != "" {
+		r.byAddr[addr] += n
+	}
+	return 0
+}
+
+func (r *room) give(addr string, n int64) {
+	if n == 0 { // refused before any of it was held
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.total -= n
+	if addr == "" {
+		return
+	}
+	if r.byAddr[addr] -= n; r.byAddr[addr] <= 0 {
+		delete(r.byAddr, addr)
+	}
+}
+
+// Unread is for pages and lists that are only read: whatever body came with
+// the question is left where it is, and the connection ends with the answer.
+// Not refused, because a proxy in front may give an ordinary GET an empty one
+// of unknown length.
+func Unread(c *gin.Context) {
+	if hasBody(c.Request) {
+		c.Header("Connection", "close")
+		c.Request.Body, c.Request.ContentLength = http.NoBody, 0
+	}
+}
+
+func hasBody(r *http.Request) bool {
+	return r.Body != nil && r.Body != http.NoBody && r.ContentLength != 0
+}
+
+// leftover is how long the rest of a body nobody read may take to arrive.
+const leftover = 2 * time.Second
+
+// Leftover bounds what follows an answer that did not wait for its body: a
+// refusal, a missing session. net/http then reads the rest of a small one, to
+// use the connection again, and by itself waits for it for ever. First of the
+// middleware. The server sets the time anew for the connection's next request.
+func Leftover(c *gin.Context) {
+	if !hasBody(c.Request) {
+		return
+	}
+	conn := http.NewResponseController(c.Writer)
+	defer func() { _ = conn.SetReadDeadline(time.Now().Add(leftover)) }()
+	c.Next()
+}
 
 // Error is a body that was cut off here: the caller's doing, never the
 // plugin's.
@@ -67,14 +171,17 @@ type Error struct {
 func (e *Error) Error() string { return "request body: " + e.cause.Error() }
 func (e *Error) Unwrap() error { return e.cause }
 
-var errTooLarge = errors.New("too large")
+var (
+	errTooLarge = errors.New("too large")
+	errNoRoom   = errors.New("no room for it now")
+)
 
 // Middleware applies the limit kind picks for a request that has a body.
 // Runs after auth, so kind knows the caller.
 func Middleware(kind func(*gin.Context) Limit) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		r := c.Request
-		if r.Body == nil || r.Body == http.NoBody || r.ContentLength == 0 {
+		if !hasBody(r) {
 			return
 		}
 		l := kind(c)
@@ -95,10 +202,36 @@ func Middleware(kind func(*gin.Context) Limit) gin.HandlerFunc {
 			}
 		}
 		r.Body = b
-		if IsUpload(r) && l != Anonymous && l != Own {
+		stranger := l == Anonymous || l == Small
+		if IsUpload(r) && !stranger {
 			c.Request = r.WithContext(context.WithValue(r.Context(), stateKey{}, b.state))
 			return
 		}
+		rooms := []*room{members}
+		switch {
+		case stranger && r.ContentLength > 0 && r.ContentLength <= briefBytes:
+			rooms = []*room{brief, strangers}
+		case stranger:
+			rooms = []*room{strangers}
+		}
+		addr := clientaddr.Of(c).Counted()
+		held := make([]int64, len(rooms))
+		b.room = func(n int64) (status int) {
+			for i, in := range rooms {
+				if status = in.take(addr, n); status == 0 {
+					held[i] += n
+					return 0
+				}
+			}
+			return status
+		}
+		// Given back when the request is over, not when the body is read: it
+		// is kept for the plugin until then.
+		defer func() {
+			for i, in := range rooms {
+				in.give(addr, held[i])
+			}
+		}()
 		raw, err := io.ReadAll(b)
 		if err != nil {
 			e := (*Error)(nil)
@@ -112,6 +245,7 @@ func Middleware(kind func(*gin.Context) Limit) gin.HandlerFunc {
 		r.Body = io.NopCloser(bytes.NewReader(raw))
 		r.ContentLength = int64(len(raw))
 		r.TransferEncoding = nil
+		c.Next()
 	}
 }
 
@@ -153,6 +287,9 @@ func IsUpload(r *http.Request) bool {
 	return err == nil && t == "multipart/form-data"
 }
 
+// noRoomWait is when to try again after a refusal for want of room.
+const noRoomWait = 5 * time.Second
+
 // Refuse answers a request whose body was not taken.
 func Refuse(w http.ResponseWriter, r *http.Request, nonce string, status int) {
 	// The rest of the body is not wanted, so the connection is of no more use.
@@ -160,6 +297,10 @@ func Refuse(w http.ResponseWriter, r *http.Request, nonce string, status int) {
 	switch status {
 	case http.StatusRequestEntityTooLarge:
 		refusal.Write(w, r, nonce, status, 0, gin.H{"error": "request body too large", "code": "body_too_large"}, refusal.TooLarge)
+	case http.StatusTooManyRequests:
+		refusal.Write(w, r, nonce, status, noRoomWait, gin.H{"error": "too much is being sent from this address at once: slow down", "code": "rate_limited"}, refusal.TooMany)
+	case http.StatusServiceUnavailable:
+		refusal.Write(w, r, nonce, status, noRoomWait, gin.H{"error": "the server is busy: try again shortly", "code": "busy"}, refusal.Crowded)
 	case http.StatusRequestTimeout:
 		refusal.Write(w, r, nonce, status, 0, gin.H{"error": "request body took too long", "code": "body_too_slow"}, refusal.TooSlow)
 	default:
@@ -175,6 +316,8 @@ type body struct {
 	done    func()
 	err     error
 	state   *state
+	// room, when set, is asked for every byte that is to be held.
+	room func(n int64) (status int)
 }
 
 func (b *body) Read(p []byte) (int, error) {
@@ -192,6 +335,13 @@ func (b *body) Read(p []byte) (int, error) {
 		}
 		b.left -= int64(n)
 	}
+	full := 0
+	if b.room != nil && n > 0 {
+		if full = b.room(int64(n)); full == 0 {
+		} else if !errors.Is(err, errTooLarge) {
+			n, err = 0, errNoRoom
+		}
+	}
 	if err == nil {
 		return n, nil
 	}
@@ -207,6 +357,8 @@ func (b *body) Read(p []byte) (int, error) {
 		b.state.end(nil)
 		b.err = err
 		return n, err
+	case errors.Is(err, errNoRoom):
+		cut = &Error{full, err}
 	case errors.Is(err, errTooLarge):
 		cut = &Error{http.StatusRequestEntityTooLarge, err}
 	case errors.As(err, &late) && late.Timeout():

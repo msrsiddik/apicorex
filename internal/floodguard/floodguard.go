@@ -207,9 +207,9 @@ func (g *Guard) Middleware(hasCredential func(*gin.Context) bool, exempt func(pa
 			return
 		}
 		cred := hasCredential(c)
-		key := "anon|" + a.IP
+		key := "anon|" + a.Counted()
 		if cred {
-			key = "badauth|" + a.IP
+			key = "badauth|" + a.Counted()
 		}
 		g.mu.Lock()
 		w := g.wait(key, s, g.now())
@@ -241,7 +241,7 @@ func (g *Guard) LoginWait(a clientaddr.Addr) time.Duration {
 	s := g.Settings()
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	fs := g.liveFailures(a.IP, s, g.now())
+	fs := g.liveFailures(a.Counted(), s, g.now())
 	if len(fs) < s.LoginFailures {
 		return 0
 	}
@@ -255,13 +255,14 @@ func (g *Guard) LoginFailed(a clientaddr.Addr) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	now := g.now()
-	g.failures[a.IP] = append(g.liveFailures(a.IP, s, now), now)
+	from := a.Counted()
+	g.failures[from] = append(g.liveFailures(from, s, now), now)
 }
 
 // LoginSucceeded clears a's failures.
 func (g *Guard) LoginSucceeded(a clientaddr.Addr) {
 	g.mu.Lock()
-	delete(g.failures, a.IP)
+	delete(g.failures, a.Counted())
 	g.mu.Unlock()
 }
 
