@@ -116,6 +116,10 @@ services:
       # Needs the reverse proxy to preserve Host (Caddyfile.example). Empty is
       # the ordinary case and changes nothing.
       PRODUCT_HOSTS: ${PRODUCT_HOSTS:-}
+      # Where "/" of a host opens, and nothing else about the host changes:
+      #
+      #   HOST_HOME=web.example.com=/school/
+      HOST_HOME: ${HOST_HOME:-}
       # The on-demand TLS gate (see Caddyfile.example). One setting turns it on:
       # ONDEMAND_TLS_PORT. Empty leaves the address empty, and Core never starts
       # the listener.

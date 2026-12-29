@@ -229,6 +229,16 @@ func NewHTTP(
 	if len(productHosts) > 0 {
 		log.Printf("[http] product hosts: %s", strings.Join(productHostNames(productHosts), ", "))
 	}
+	hostHomes, err := parseHostHomes(os.Getenv("HOST_HOME"))
+	if err != nil {
+		log.Fatalf("[http] HOST_HOME: %v", err)
+	}
+	for host := range hostHomes {
+		if _, both := productHosts[host]; both {
+			log.Fatalf("[http] HOST_HOME: %s is in PRODUCT_HOSTS, which says already what its \"/\" is", host)
+		}
+	}
+	engine.Use(hostHome(hostHomes))
 	engine.Use(productHostRewrite(disp, productHosts))
 	engine.Use(resolveCustomDomain(disp, domainResolver))
 
