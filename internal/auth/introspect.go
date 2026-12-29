@@ -137,7 +137,7 @@ type Introspector struct {
 
 	mu    sync.Mutex
 	cache map[string]cacheEntry
-	// forgets counts ForgetUser calls: an answer asked for before one is not
+	// forgets counts Forget and ForgetUser calls: an answer asked for before one is not
 	// kept after it, since it may be from before the change.
 	forgets uint64
 }
@@ -216,6 +216,7 @@ func (i *Introspector) Forget(tokenHash string) {
 	}
 	i.mu.Lock()
 	defer i.mu.Unlock()
+	i.forgets++ // an answer on its way is from before, as in ForgetUser
 	delete(i.cache, tokenHash)
 }
 
