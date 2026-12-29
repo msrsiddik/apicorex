@@ -1,6 +1,7 @@
-# A launch tag (edukorno-YYYY.MM.N) on a tested commit of develop becomes one
-# linux/amd64 image on GHCR. The same digest goes to staging and then to
-# production; nothing is built on a server. See edukorno-server, docs/ci-cd.md.
+# A launch tag (edukorno-YYYY.MM.N) on a commit of main that staging ran and
+# passed becomes one linux/amd64 image on GHCR. The same digest goes to staging
+# and then to production; nothing is built on a server. See edukorno-server,
+# docs/pipeline.md and docs/ci-cd.md.
 #
 # The five service repos have this same file; only IMAGE differs. A tag runs the
 # file as it is in the tagged commit.
@@ -13,6 +14,7 @@ on:
 permissions:
   contents: read
   actions: read # was ci green for this commit
+  statuses: read # did staging pass it
   packages: write
 
 concurrency:

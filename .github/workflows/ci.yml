@@ -1,15 +1,17 @@
-# Checks every push and pull request to develop: go vet, the full tests, and a
+# Checks every push and pull request to develop, and to hotfix: go vet, the full tests, and a
 # scan for committed secrets. Nothing is built or published here (release.yml).
 # This repo is public, so its minutes are free. No secret is needed: every Go module it uses is public.
 # A change to documents alone does not run it; release.yml knows that.
+# staging and main get no run of their own: they only ever move to a commit that
+# has passed here (edukorno-server, docs/pipeline.md).
 name: ci
 
 on:
   push:
-    branches: [develop]
+    branches: [develop, hotfix]
     paths-ignore: ["**.md", "docs/**"]
   pull_request:
-    branches: [develop]
+    branches: [develop, hotfix]
     paths-ignore: ["**.md", "docs/**"]
 
 permissions:
