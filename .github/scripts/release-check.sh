@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # release.yml: is this tag allowed to become an image for production?
 #
+# - it is a tag, not a branch (a run started by hand may be given either);
 # - its name is edukorno-YYYY.MM.N;
 # - its commit is on main;
 # - staging ran exactly this commit and passed: the mark "pipeline/staging",
@@ -8,12 +9,13 @@
 #   record before it moves main;
 # - ci passed on it (ci-green.sh).
 #
-# From the workflow: GITHUB_REF_NAME, GITHUB_SHA, GITHUB_REPOSITORY, GH_TOKEN.
+# From the workflow: GITHUB_REF_TYPE, GITHUB_REF_NAME, GITHUB_SHA, GITHUB_REPOSITORY, GH_TOKEN.
 # The five service repos have this same file.
 set -euo pipefail
 
 fail() { echo "::error::$1"; exit 1; }
 
+[[ "${GITHUB_REF_TYPE:-}" == tag ]] || fail "$GITHUB_REF_NAME is a ${GITHUB_REF_TYPE:-ref of no kind}, not a tag"
 [[ "$GITHUB_REF_NAME" =~ ^edukorno-20[0-9]{2}\.(0[1-9]|1[0-2])\.(0|[1-9][0-9]*)$ ]] ||
 	fail "$GITHUB_REF_NAME is not edukorno-YYYY.MM.N"
 git merge-base --is-ancestor "$GITHUB_SHA" origin/main || fail "$GITHUB_SHA is not on main"
