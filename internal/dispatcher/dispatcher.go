@@ -187,11 +187,11 @@ func (d *Dispatcher) ProxyFor(target *url.URL) *httputil.ReverseProxy {
 				return
 			}
 			if errors.Is(context.Cause(r.Context()), errUpstreamTimeout) {
-				log.Printf("[proxy] %s %s: %v", r.Method, r.URL.Path, errUpstreamTimeout)
+				log.Printf("[proxy] %s %s: %v", r.Method, routeOf(w), errUpstreamTimeout)
 				refusal.Write(w, r, nonceOf(w), http.StatusGatewayTimeout, 0, gin.H{"error": "plugin did not answer in time"}, refusal.Slow)
 				return
 			}
-			log.Printf("[proxy] error proxying %s %s: %v", r.Method, r.URL.Path, err)
+			log.Printf("[proxy] error proxying %s %s: %v", r.Method, routeOf(w), err)
 			why := refusal.Broken
 			if op := (*net.OpError)(nil); errors.As(err, &op) && op.Op == "dial" {
 				why = refusal.Down // never connected, so nothing was sent
@@ -580,6 +580,8 @@ func (d *Dispatcher) Dispatch(c *gin.Context) {
 		return
 	}
 	plugin := entry.pluginName
+	route := loggedPath(entry.pattern, path)
+	c.Set(routeKey, route)
 
 	// An account reaches only the routes opened to accounts: a route written
 	// for staff with no permission declared would otherwise take any caller
@@ -740,7 +742,7 @@ func (d *Dispatcher) Dispatch(c *gin.Context) {
 	// for as long as the conversation does.
 	req, deadline := withHeaderDeadline(req, requestTimeout)
 	defer deadline.done()
-	rec := &statusRecorder{ResponseWriter: c.Writer, status: http.StatusOK, onHeader: deadline.stop, nonce: secheaders.Nonce(c)}
+	rec := &statusRecorder{ResponseWriter: c.Writer, status: http.StatusOK, onHeader: deadline.stop, nonce: secheaders.Nonce(c), route: route}
 	secheaders.ForPlugin(c.Writer.Header())
 	pluginEntry.Proxy.ServeHTTP(rec, req)
 	span.SetAttributes(attribute.Int("http.status_code", rec.status))
@@ -764,9 +766,16 @@ func (d *Dispatcher) Dispatch(c *gin.Context) {
 	protection.RequestDuration.WithLabelValues(plugin, method).Observe(duration.Seconds())
 	protection.LogRequest(protection.RequestLog{
 		PluginID: entry.pluginID, TenantID: tenantID,
-		Path: path, Method: method, Status: rec.status,
+		Path: route, Method: method, Status: rec.status,
 		Duration: duration, RequestID: requestID,
 	})
+}
+
+func routeOf(w http.ResponseWriter) string {
+	if rec, ok := w.(*statusRecorder); ok {
+		return rec.route
+	}
+	return "(no route)"
 }
 
 // statusRecorder captures the response status for logging / circuit breaker.
@@ -780,6 +789,8 @@ type statusRecorder struct {
 	// nonce is the response's CSP nonce, for the page ProxyFor's error handler
 	// writes when the plugin gave no answer.
 	nonce string
+	// route is what the log calls the request (loggedPath).
+	route string
 	// noAnswer is why the plugin gave no answer: it could not be reached, hung
 	// up, or ran past its request timeout. Nil when it answered, whatever the
 	// status.

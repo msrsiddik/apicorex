@@ -12,7 +12,7 @@ var logger = slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level:
 type RequestLog struct {
 	PluginID  string
 	TenantID  string
-	Path      string
+	Path      string // the route, not the address (dispatcher.loggedPath)
 	Method    string
 	Status    int
 	Duration  time.Duration

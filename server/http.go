@@ -58,7 +58,7 @@ func NewHTTP(
 ) *HTTPServer {
 	gin.SetMode(gin.ReleaseMode)
 	engine := gin.New()
-	engine.Use(gin.Recovery(), bodylimit.Leftover)
+	engine.Use(recovered, bodylimit.Leftover)
 
 	// Who is calling, read once from what Core's own proxies wrote (see
 	// internal/clientaddr) — first, so the dashboard login's limit and every
