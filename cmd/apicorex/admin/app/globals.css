@@ -119,10 +119,6 @@
 @layer base {
   * {
     border-color: var(--border);
-    scrollbar-width: thin;
-  }
-  html {
-    scrollbar-color: color-mix(in srgb, var(--muted-foreground) 55%, transparent) transparent;
   }
   body {
     background-color: var(--background);
@@ -133,5 +129,46 @@
   :focus-visible {
     outline: 2px solid var(--ring);
     outline-offset: 2px;
+  }
+}
+
+/* Scroll bars: thin, a quiet thumb in the theme's own grey, no track. Every
+   scroller inherits it; nothing else in the console styles one. The same rules
+   as the web apps' (apicorex-ui, theme.css), and as there no
+   ::-webkit-scrollbar: it would make a Mac's hidden bars stand there for good.
+   With forced colours the system draws its own. */
+@layer base {
+  @media screen and (not (forced-colors: active)) {
+    * {
+      scrollbar-width: thin;
+    }
+    :root {
+      scrollbar-color: color-mix(in srgb, var(--muted-foreground) 55%, transparent) transparent;
+    }
+    /* The menu's bar shows under the pointer, or when the keyboard is in it. */
+    @media (hover: hover) {
+      .scroll-quiet:not(:hover, :has(:focus-visible)) {
+        scrollbar-color: transparent transparent;
+      }
+    }
+  }
+  /* Its place is kept, so nothing moves sideways when a bar comes. */
+  @media screen {
+    :root, .overflow-y-auto, textarea {
+      scrollbar-gutter: stable;
+    }
+  }
+  /* While there is more below, the last rows fade into the menu's own colour.
+     The fade is the list's last piece: it stands at the foot while the rows run
+     under it, and at the end it has its own place beneath them. */
+  .scroll-quiet::after {
+    content: "";
+    position: sticky;
+    bottom: -0.5rem; /* the menu's own padding */
+    flex: none;
+    height: 2.25rem;
+    margin-bottom: -0.5rem;
+    background: linear-gradient(to top, var(--card) 15%, transparent);
+    pointer-events: none;
   }
 }

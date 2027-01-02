@@ -91,7 +91,7 @@ func (why Reason) page(method, nonce string) []byte {
 <meta name="robots" content="noindex">
 <title>%[1]s</title>
 <style>
-:root{color-scheme:light dark}
+:root{color-scheme:light dark;scrollbar-width:thin;scrollbar-color:#8888 transparent}
 body{margin:0;min-height:100vh;display:grid;place-items:center;font:17px/1.6 system-ui,sans-serif;background:Canvas;color:CanvasText}
 main{max-width:26rem;padding:1.5rem;text-align:center}
 h1{font-size:1.4rem;margin:0 0 .5rem}

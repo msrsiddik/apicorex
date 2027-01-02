@@ -81,7 +81,7 @@ export default function Sidebar({
         </button>
       </div>
 
-      <nav className="flex min-h-0 flex-1 flex-col gap-0.5 overflow-y-auto px-2 py-2">
+      <nav className="scroll-quiet flex min-h-0 flex-1 flex-col gap-0.5 overflow-y-auto px-2 py-2">
         {!collapsed && (
           <span className="px-2 pb-1 pt-2 text-[11px] uppercase tracking-wide text-muted-foreground">Gateway</span>
         )}
